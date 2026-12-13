@@ -2,6 +2,8 @@
 /* Inference for Llama-2 Transformer model in pure C */
 
 #include <stdio.h>
+#include <stdint.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <ctype.h>
 #include <time.h>
@@ -27,7 +29,27 @@ typedef struct {
     int seq_len; // max sequence length
 } Config;
 
-// -DWEIGHT_FP16 packs the standard FP32 checkpoint in memory only
+// The flags select the in-memory representation of an FP32 checkpoint
+#if defined(WEIGHT_INT8) && defined(WEIGHT_FP16)
+#error "Select either WEIGHT_INT8 or WEIGHT_FP16"
+#endif
+#ifdef WEIGHT_INT8
+// One FP32 scale per 64 signed bytes. Vector loads start on multiples
+// of 16 within a row, so no load crosses a scale boundary
+enum { Q8_GROUP = 64 };
+typedef struct {
+    int8_t q[Q8_GROUP];
+    float scale;
+} Weight;
+typedef float NormWeight;
+
+// Each matrix row starts at a block boundary, even for a short last group
+static inline int weight_stride(int n) { return 1 + (n - 1) / Q8_GROUP; }
+static inline float weight_at(const Weight *row, int j) {
+    const Weight *g = row + j / Q8_GROUP;
+    return g->q[j % Q8_GROUP] * g->scale;
+}
+#else
 #ifdef WEIGHT_FP16
 #ifndef __FLT16_MANT_DIG__
 #error "WEIGHT_FP16 requires compiler support for _Float16"
@@ -36,13 +58,17 @@ typedef _Float16 Weight;
 #else
 typedef float Weight;
 #endif
+typedef Weight NormWeight;
+static inline int weight_stride(int n) { return n; }
+static inline float weight_at(const Weight *row, int j) { return row[j]; }
+#endif
 
 typedef struct {
     // token embedding table
     Weight* token_embedding_table;    // (vocab_size, dim)
     // weights for rmsnorms
-    Weight* rms_att_weight; // (layer, dim) rmsnorm weights
-    Weight* rms_ffn_weight; // (layer, dim)
+    NormWeight* rms_att_weight; // (layer, dim) rmsnorm weights
+    NormWeight* rms_ffn_weight; // (layer, dim)
     // weights for matmuls. note dim == n_heads * head_size
     Weight* wq; // (layer, dim, n_heads * head_size)
     Weight* wk; // (layer, dim, n_kv_heads * head_size)
@@ -53,7 +79,7 @@ typedef struct {
     Weight* w2; // (layer, dim, hidden_dim)
     Weight* w3; // (layer, hidden_dim, dim)
     // final rmsnorm
-    Weight* rms_final_weight; // (dim,)
+    NormWeight* rms_final_weight; // (dim,)
     // (optional) classifier weights for the logits, on the last layer
     Weight* wcls;
 } TransformerWeights;
@@ -94,7 +120,7 @@ typedef struct {
     RunState state; // buffers for the "wave" of activations in the forward pass
     // Checkpoint storage
     int fd; // -1 when the weights live on the heap
-    Weight* data; // mapped FP32 checkpoint or packed FP16 payload
+    Weight* data; // mapped checkpoint or packed weights
     ssize_t file_size; // size of the checkpoint file in bytes
 } Transformer;
 
@@ -138,6 +164,7 @@ void free_run_state(RunState* s) {
     free(s->value_cache);
 }
 
+#ifndef WEIGHT_INT8
 void memory_map_weights(TransformerWeights *w, Config* p, Weight* ptr, int shared_weights) {
     int head_size = p->dim / p->n_heads;
     // make sure the multiplications below are done in 64bit to fit the parameter counts of 13B+ models
@@ -168,11 +195,10 @@ void memory_map_weights(TransformerWeights *w, Config* p, Weight* ptr, int share
     ptr += (long long) p->seq_len * head_size / 2; // skip what used to be freq_cis_imag (for RoPE)
     w->wcls = shared_weights ? w->token_embedding_table : ptr;
 }
+#endif
 
-#ifdef WEIGHT_FP16
-// Stream the original file through a fixed-size buffer. The element offsets
-// stay the same, so tied embeddings still share storage with the classifier
-static Weight *read_fp16_weights(FILE *file, const Config *p, ssize_t bytes, int shared) {
+#if defined(WEIGHT_FP16) || defined(WEIGHT_INT8)
+static size_t check_payload(FILE *file, const Config *p, ssize_t bytes, int shared) {
     if (bytes <= (ssize_t) sizeof(Config) || (bytes - sizeof(Config)) % sizeof(float) ||
         p->dim <= 0 || p->hidden_dim <= 0 || p->n_layers <= 0 || p->vocab_size <= 0 ||
         p->n_heads <= 0 || p->n_kv_heads <= 0 || p->seq_len <= 0 ||
@@ -193,6 +219,12 @@ static Weight *read_fp16_weights(FILE *file, const Config *p, ssize_t bytes, int
         exit(EXIT_FAILURE);
     }
 
+    return count;
+}
+#endif
+
+#ifdef WEIGHT_FP16
+static Weight *read_fp16_weights(FILE *file, size_t count) {
     Weight *packed = malloc(count * sizeof(Weight));
     if (!packed) { fprintf(stderr, "Weight allocation failed\n"); exit(EXIT_FAILURE); }
     enum { CHUNK = 16384 };
@@ -210,23 +242,118 @@ static Weight *read_fp16_weights(FILE *file, const Config *p, ssize_t bytes, int
 }
 #endif
 
+#ifdef WEIGHT_INT8
+static void read_floats(FILE *file, float *dst, size_t n) {
+    if (fread(dst, sizeof(float), n, file) != n) {
+        fprintf(stderr, "Failed to read weights\n");
+        exit(EXIT_FAILURE);
+    }
+}
+
+// Use a symmetric range so an all-zero block needs no special zero point
+static Weight *pack_matrix(FILE *file, Weight **next, float *row, size_t rows, int n) {
+    Weight *first = *next;
+    for (size_t i = 0; i < rows; i++) {
+        read_floats(file, row, n);
+        for (int j = 0; j < n; ) {
+            Weight *g = (*next)++;
+            int len = n - j < Q8_GROUP ? n - j : Q8_GROUP;
+            // Compare absolute FP32 bit patterns so NaN/Inf are detected even with -Ofast
+            uint32_t maximum = 0;
+            for (int k = 0; k < len; k++) {
+                uint32_t bits;
+                memcpy(&bits, row + j + k, sizeof(bits));
+                bits &= 0x7fffffffu;
+                if (bits > maximum) maximum = bits;
+            }
+            if (maximum >= 0x7f800000u) {
+                fprintf(stderr, "Non-finite INT8 weight\n");
+                exit(EXIT_FAILURE);
+            }
+            float peak;
+            memcpy(&peak, &maximum, sizeof(peak));
+            g->scale = peak / 127.0f;
+            // A vanishing scale cannot be inverted safely
+            float factor = peak >= 0x1p-120f ? 127.0f / peak : 0.0f;
+            for (int k = 0; k < len; k++)
+                g->q[k] = (int8_t) nearbyintf(row[j + k] * factor);
+            if (len < Q8_GROUP) memset(g->q + len, 0, Q8_GROUP - len);
+            j += len;
+        }
+    }
+    return first;
+}
+
+// Preserve the original order and keep the small RMSNorm vectors in FP32
+static Weight *read_int8_weights(FILE *file, const Config *p, TransformerWeights *w, int shared) {
+    size_t d = p->dim, h = p->hidden_dim, l = p->n_layers;
+    size_t kv = d / p->n_heads * p->n_kv_heads;
+    size_t embed = (size_t) p->vocab_size * (shared ? 1 : 2);
+    size_t blocks = (embed + l * 2 * (d + kv + h)) * weight_stride(p->dim)
+                  + l * d * weight_stride(p->hidden_dim);
+    size_t norms = (2 * l + 1) * d;
+    if (blocks > (SIZE_MAX - norms * sizeof(float)) / sizeof(Weight)) {
+        fprintf(stderr, "Weights too large\n");
+        exit(EXIT_FAILURE);
+    }
+    Weight *packed = malloc(blocks * sizeof(Weight) + norms * sizeof(float));
+    float *row = malloc((d > h ? d : h) * sizeof(float));
+    if (!packed || !row) { fprintf(stderr, "Weight allocation failed\n"); exit(EXIT_FAILURE); }
+    Weight *next = packed;
+    w->rms_att_weight = (float*) (packed + blocks);
+    w->rms_ffn_weight = w->rms_att_weight + l * d;
+    w->rms_final_weight = w->rms_ffn_weight + l * d;
+
+    w->token_embedding_table = pack_matrix(file, &next, row, p->vocab_size, p->dim);
+    read_floats(file, w->rms_att_weight, l * d);
+    w->wq = pack_matrix(file, &next, row, l * d, p->dim);
+    w->wk = pack_matrix(file, &next, row, l * kv, p->dim);
+    w->wv = pack_matrix(file, &next, row, l * kv, p->dim);
+    w->wo = pack_matrix(file, &next, row, l * d, p->dim);
+    read_floats(file, w->rms_ffn_weight, l * d);
+    w->w1 = pack_matrix(file, &next, row, l * h, p->dim);
+    w->w2 = pack_matrix(file, &next, row, l * d, p->hidden_dim);
+    w->w3 = pack_matrix(file, &next, row, l * h, p->dim);
+    read_floats(file, w->rms_final_weight, d);
+    w->wcls = w->token_embedding_table;
+    if (!shared) {
+        // Skip the two legacy RoPE tables before the separate classifier
+        long skip = (long) p->seq_len * (p->dim / p->n_heads) * sizeof(float);
+        if (fseek(file, skip, SEEK_CUR)) {
+            fprintf(stderr, "Failed to locate classifier\n");
+            exit(EXIT_FAILURE);
+        }
+        w->wcls = pack_matrix(file, &next, row, p->vocab_size, p->dim);
+    }
+    free(row);
+    return packed;
+}
+#endif
+
 void read_checkpoint(char* checkpoint, Config* config, TransformerWeights* weights,
                      int* fd, Weight** data, ssize_t* file_size) {
     FILE *file = fopen(checkpoint, "rb");
     if (!file) { fprintf(stderr, "Couldn't open file %s\n", checkpoint); exit(EXIT_FAILURE); }
     // read in the config header
     if (fread(config, sizeof(Config), 1, file) != 1) { exit(EXIT_FAILURE); }
+    if (config->vocab_size == INT_MIN) { fprintf(stderr, "Invalid vocabulary size\n"); exit(EXIT_FAILURE); }
     // negative vocab size is hacky way of signaling unshared weights. bit yikes.
     int shared_weights = config->vocab_size > 0 ? 1 : 0;
     config->vocab_size = abs(config->vocab_size);
     // figure out the file size
     fseek(file, 0, SEEK_END); // move file pointer to end of file
     *file_size = ftell(file); // get the file size, in bytes
-#ifdef WEIGHT_FP16
+#ifdef WEIGHT_INT8
     *fd = -1;
-    *data = read_fp16_weights(file, config, *file_size, shared_weights);
+    check_payload(file, config, *file_size, shared_weights);
+    *data = read_int8_weights(file, config, weights, shared_weights);
     fclose(file);
-    Weight *weights_ptr = *data;
+#elif defined(WEIGHT_FP16)
+    *fd = -1;
+    size_t count = check_payload(file, config, *file_size, shared_weights);
+    *data = read_fp16_weights(file, count);
+    fclose(file);
+    memory_map_weights(weights, config, *data, shared_weights);
 #else
     fclose(file);
     // memory map the Transformer weights into the data pointer
@@ -235,8 +362,8 @@ void read_checkpoint(char* checkpoint, Config* config, TransformerWeights* weigh
     *data = mmap(NULL, *file_size, PROT_READ, MAP_PRIVATE, *fd, 0);
     if (*data == MAP_FAILED) { fprintf(stderr, "mmap failed!\n"); exit(EXIT_FAILURE); }
     float* weights_ptr = *data + sizeof(Config)/sizeof(float);
-#endif
     memory_map_weights(weights, config, weights_ptr, shared_weights);
+#endif
 }
 
 void build_transformer(Transformer *t, char* checkpoint_path) {
@@ -247,7 +374,7 @@ void build_transformer(Transformer *t, char* checkpoint_path) {
 }
 
 void free_transformer(Transformer* t) {
-#ifdef WEIGHT_FP16
+#if defined(WEIGHT_FP16) || defined(WEIGHT_INT8)
     free(t->data);
 #else
     // close the memory mapping
@@ -261,7 +388,7 @@ void free_transformer(Transformer* t) {
 // ----------------------------------------------------------------------------
 // neural net blocks; the dynamics of the Transformer
 
-void rmsnorm(float* o, float* x, const Weight* weight, int size) {
+void rmsnorm(float* o, float* x, const NormWeight* weight, int size) {
     // calculate sum of squares
     float ss = 0.0f;
     for (int j = 0; j < size; j++) {
@@ -402,11 +529,15 @@ static void pool_bind(int id) {
 // One row of W shared by a small group of independent sequences
 // All callers pass a constant width so GCC can unroll the lane loop
 #ifdef __AVX512F__
-static inline __m512 load_weights(const Weight *p) {
-#ifdef WEIGHT_FP16
-    return _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i_u*) p));
+static inline __m512 load_weights(const Weight *row, int j) {
+#ifdef WEIGHT_INT8
+    const Weight *g = row + j / Q8_GROUP;
+    __m128i q = _mm_loadu_si128((const __m128i_u*) (g->q + j % Q8_GROUP));
+    return _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(q)), _mm512_set1_ps(g->scale));
+#elif defined(WEIGHT_FP16)
+    return _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i_u*) (row + j)));
 #else
-    return _mm512_loadu_ps(p);
+    return _mm512_loadu_ps(row + j);
 #endif
 }
 #endif
@@ -415,11 +546,11 @@ static inline void dot_batch(float *out, const float *x, const Weight *row,
                              int n, int d, int width) {
     float sum[8] = {0};
     int j = 0;
-#if defined(WEIGHT_FP16) && defined(__AVX512F__)
+#if (defined(WEIGHT_FP16) || defined(WEIGHT_INT8)) && defined(__AVX512F__)
     // Widen each group of weights once and share it across the batch
     __m512 a[8] = {0}, b[8] = {0};
     for (; j + 32 <= n; j += 32) {
-        __m512 w0 = load_weights(row + j), w1 = load_weights(row + j + 16);
+        __m512 w0 = load_weights(row, j), w1 = load_weights(row, j + 16);
         for (int k = 0; k < width; k++) {
             const float *p = x + (long) k * n + j;
             a[k] = _mm512_fmadd_ps(w0, _mm512_loadu_ps(p), a[k]);
@@ -427,7 +558,7 @@ static inline void dot_batch(float *out, const float *x, const Weight *row,
         }
     }
     if (j + 16 <= n) {
-        __m512 w0 = load_weights(row + j);
+        __m512 w0 = load_weights(row, j);
         for (int k = 0; k < width; k++)
             a[k] = _mm512_fmadd_ps(w0, _mm512_loadu_ps(x + (long) k * n + j), a[k]);
         j += 16;
@@ -435,7 +566,7 @@ static inline void dot_batch(float *out, const float *x, const Weight *row,
     for (int k = 0; k < width; k++) sum[k] = _mm512_reduce_add_ps(_mm512_add_ps(a[k], b[k]));
 #endif
     for (; j < n; ++j) {
-        float weight = row[j];
+        float weight = weight_at(row, j);
         for (int k = 0; k < width; ++k)
             sum[k] += weight * x[(long)k * n + j];
     }
@@ -459,17 +590,26 @@ static inline __attribute__((always_inline)) void feat_rows(
     __m512 a[8][FEAT_GMAX] = {0};
     __m256 tail[8] = {0};
     for (int first = 0; first < n; ) {
-#ifdef WEIGHT_FP16
+#if defined(WEIGHT_FP16) || defined(WEIGHT_INT8)
         // Widen a small panel once instead of converting each broadcast
         enum { stride = 128 };
+#ifdef WEIGHT_INT8
+        _Static_assert(stride % Q8_GROUP == 0, "Weight panels must contain whole INT8 groups");
+#endif
         float block[8 * stride];
         const int len = n - first < stride ? n - first : stride;
         for (int u = 0; u < rows; u++) {
+            // A panel starts on a group boundary. Move the base pointer
+            // once per row and keep the inner offset local to the panel
+#ifdef WEIGHT_INT8
+            const Weight *p = w + (long) u * weight_stride(n) + first / Q8_GROUP;
+#else
             const Weight *p = w + (long) u * n + first;
+#endif
             int j = 0;
             for (; j + 16 <= len; j += 16)
-                _mm512_storeu_ps(block + u * stride + j, load_weights(p + j));
-            for (; j < len; j++) block[u * stride + j] = p[j];
+                _mm512_storeu_ps(block + u * stride + j, load_weights(p, j));
+            for (; j < len; j++) block[u * stride + j] = weight_at(p, j);
         }
 #else
         const int stride = n, len = n;
@@ -517,9 +657,9 @@ static inline __attribute__((always_inline)) void feat_block(
     int lanes = 1 + (B - 1) % 16;
     __mmask16 last = (1u << lanes) - 1;
     for (; lo + 8 <= hi; lo += 8)
-        feat_rows(xout + lo, x, w + (long) lo * n, n, d, width, 8, off, last);
+        feat_rows(xout + lo, x, w + (long) lo * weight_stride(n), n, d, width, 8, off, last);
     for (; lo < hi; lo++)
-        feat_rows(xout + lo, x, w + (long) lo * n, n, d, width, 1, off, last);
+        feat_rows(xout + lo, x, w + (long) lo * weight_stride(n), n, d, width, 1, off, last);
 }
 
 static void matmul_kernel_feat(float* xout, const float* x, const Weight* w,
@@ -535,9 +675,9 @@ static inline void dot_tile(float *out, const float *x, const Weight *w,
                             int n, int d) {
     __m512 a[8] = {0}, b[8] = {0}, c[8] = {0};
     for (int j = 0; j < n; j += 16) {
-        __m512 w0 = load_weights(w + j);
-        __m512 w1 = load_weights(w + n + j);
-        __m512 w2 = load_weights(w + 2L*n + j);
+        __m512 w0 = load_weights(w, j);
+        __m512 w1 = load_weights(w + weight_stride(n), j);
+        __m512 w2 = load_weights(w + 2L * weight_stride(n), j);
         #pragma GCC unroll 8
         for (int k = 0; k < 8; ++k) {
             __m512 v = _mm512_loadu_ps(x + (long)k*n + j);
@@ -561,12 +701,12 @@ void matmul_kernel(float* xout, const float* x, const Weight* w,
     // Keep the compiler-vectorized FP32 loop for a single sequence
     if (B == 1) {
         for (int i = lo; i < hi; ++i) {
-            const Weight *row = w + (long)i * n;
-#if defined(WEIGHT_FP16) && defined(__AVX512F__)
+            const Weight *row = w + (long)i * weight_stride(n);
+#if (defined(WEIGHT_FP16) || defined(WEIGHT_INT8)) && defined(__AVX512F__)
             dot_batch(xout + i, x, row, n, d, 1);
 #else
             float sum = 0.0f;
-            for (int j = 0; j < n; ++j) sum += row[j] * x[j];
+            for (int j = 0; j < n; ++j) sum += weight_at(row, j) * x[j];
             xout[i] = sum;
 #endif
         }
@@ -579,11 +719,11 @@ void matmul_kernel(float* xout, const float* x, const Weight* w,
         for (; lo <= hi - 3; lo += 3)
             for (int b = 0; b < B; b += 8)
                 dot_tile(xout + (long)b*d + lo, x + (long)b*n,
-                         w + (long)lo*n, n, d);
+                         w + (long)lo * weight_stride(n), n, d);
     }
 #endif
     for (int i = lo; i < hi; i++) {
-        const Weight* row = w + (long) i * n;
+        const Weight* row = w + (long) i * weight_stride(n);
         // Consume groups from largest to smallest. Only one lane can remain
         int b = 0;
         for (; b <= B - 8; b += 8)
@@ -845,12 +985,13 @@ float* forward_batch(Transformer* transformer, int* tokens, int pos, int B) {
     int kv_mul = p->n_heads / p->n_kv_heads;
     int hidden_dim = p->hidden_dim;
     int head_size = dim / p->n_heads;
+    int stride = weight_stride(dim);
     long kv_seq = (long) p->n_layers * p->seq_len * kv_dim;   // per-sequence cache
 
     for (int b = 0; b < B; b++) {
-        const Weight *embedding = w->token_embedding_table + (long) tokens[b] * dim;
-#ifdef WEIGHT_FP16
-        for (int i = 0; i < dim; i++) s->x[(long) b * dim + i] = embedding[i];
+        const Weight *embedding = w->token_embedding_table + (long) tokens[b] * stride;
+#if defined(WEIGHT_FP16) || defined(WEIGHT_INT8)
+        for (int i = 0; i < dim; i++) s->x[(long) b * dim + i] = weight_at(embedding, i);
 #else
         memcpy(s->x + (long) b * dim, embedding, dim * sizeof(float));
 #endif
@@ -866,9 +1007,9 @@ float* forward_batch(Transformer* transformer, int* tokens, int pos, int B) {
         // q, k, v for every sequence at once; k and v land in staging buffers
         // until RoPE has rotated the keys for this position
         const Projection qkv[] = {
-            {s->q,  w->wq + l * dim * dim,    dim},
-            {s->kb, w->wk + l * dim * kv_dim, kv_dim},
-            {s->vb, w->wv + l * dim * kv_dim, kv_dim},
+            {s->q,  w->wq + l * dim * stride,    dim},
+            {s->kb, w->wk + l * kv_dim * stride, kv_dim},
+            {s->vb, w->wv + l * kv_dim * stride, kv_dim},
         };
         matmul_group(s->xb, dim, B, qkv, 3);
 
@@ -911,7 +1052,7 @@ float* forward_batch(Transformer* transformer, int* tokens, int pos, int B) {
         pool.task.at_dim = dim;  pool.task.at_kv_seq = kv_seq;  pool.task.at_loff = loff;
         pool_dispatch();
 
-        matmul(s->xb2, s->xb, w->wo + l * dim * dim, dim, dim, B);
+        matmul(s->xb2, s->xb, w->wo + l * dim * stride, dim, dim, B);
         for (long i = 0; i < (long) B * dim; i++) s->x[i] += s->xb2[i];
 
         for (int b = 0; b < B; b++) {
@@ -920,8 +1061,8 @@ float* forward_batch(Transformer* transformer, int* tokens, int pos, int B) {
         }
 
         const Projection ffn[] = {
-            {s->hb,  w->w1 + l * dim * hidden_dim, hidden_dim},
-            {s->hb2, w->w3 + l * dim * hidden_dim, hidden_dim},
+            {s->hb,  w->w1 + l * hidden_dim * stride, hidden_dim},
+            {s->hb2, w->w3 + l * hidden_dim * stride, hidden_dim},
         };
         matmul_group(s->xb, dim, B, ffn, 2);
         for (long i = 0; i < (long) B * hidden_dim; i++) {
@@ -929,7 +1070,7 @@ float* forward_batch(Transformer* transformer, int* tokens, int pos, int B) {
             val *= (1.0f / (1.0f + expf(-val)));      // SwiGLU
             s->hb[i] = val * s->hb2[i];
         }
-        matmul(s->xb, s->hb, w->w2 + l * dim * hidden_dim, hidden_dim, dim, B);
+        matmul(s->xb, s->hb, w->w2 + l * dim * weight_stride(hidden_dim), hidden_dim, dim, B);
         for (long i = 0; i < (long) B * dim; i++) s->x[i] += s->xb[i];
     }
 
