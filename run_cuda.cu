@@ -1,4 +1,4 @@
-// FP32 CUDA baseline. The C driver owns the model, tokenizer and sampler.
+// FP32 CUDA backend. The C driver owns the model, tokenizer and sampler.
 // The default stream orders the projections, selection and host transfers.
 #include <cuda_runtime.h>
 #include <math_constants.h>
@@ -127,7 +127,7 @@ __global__ void rmsnorm(float *out, const float *x, const float *weight, int dim
         out[base + j] = weight[j] * (x[base + j] * scale);
 }
 
-// One warp computes one output for one sequence. No weight reuse across sequences yet.
+// One warp per output for a single sequence or an incomplete tile.
 __global__ void matvec(float *out, const float *x, const float *w, int n, int rows) {
     int row = blockIdx.x * warps + threadIdx.x / lanes;
     if (row >= rows) return;
@@ -138,6 +138,53 @@ __global__ void matvec(float *out, const float *x, const float *w, int n, int ro
     for (int j = lane; j < n; j += lanes) sum += a[j] * b[j];
     sum = warp_sum(sum);
     if (lane == 0) out[(size_t)blockIdx.y * rows + row] = sum;
+}
+
+constexpr int tile_rows = 2;
+
+// The block loads each weight once for a tile of sequences. Each warp
+// computes several dot products in parallel, preserving matvec's order
+// of FP32 operations within each lane and across the warp.
+template<int seq_per_warp>
+__global__ void matmul_tiled(float *out, const float *x, const float *w, int n, int rows) {
+    __shared__ float tile[tile_rows][threads];
+    int t = threadIdx.x, lane = t % lanes;
+    int row = blockIdx.x * tile_rows;
+    int first = (blockIdx.y * warps + t / lanes) * seq_per_warp;
+    float sums[seq_per_warp][tile_rows] = {};
+
+    for (int k = 0; k < n; k += threads) {
+        #pragma unroll
+        for (int r = 0; r < tile_rows; r++)
+            tile[r][t] = w[(size_t)(row + r) * n + k + t];
+        __syncthreads();
+
+        #pragma unroll
+        for (int j = 0; j < threads; j += lanes) {
+            #pragma unroll
+            for (int s = 0; s < seq_per_warp; s++) {
+                float v = x[(size_t)(first + s) * n + k + j + lane];
+                #pragma unroll
+                for (int r = 0; r < tile_rows; r++)
+                    sums[s][r] += v * tile[r][j + lane];
+            }
+        }
+        __syncthreads(); // all warps must finish reading before the next load
+    }
+    #pragma unroll
+    for (int s = 0; s < seq_per_warp; s++) {
+        #pragma unroll
+        for (int r = 0; r < tile_rows; r++) {
+            float sum = warp_sum(sums[s][r]);
+            if (lane == 0) out[(size_t)(first + s) * rows + row + r] = sum;
+        }
+    }
+}
+
+template<int seq_per_warp>
+void launch_tiled(float *out, const float *x, const float *w, int n, int rows, int batch) {
+    dim3 grid(rows / tile_rows, batch / (warps * seq_per_warp));
+    matmul_tiled<seq_per_warp><<<grid, threads>>>(out, x, w, n, rows);
 }
 
 __global__ void rope_cache(float *q, const float *k, const float *v, float *keys, float *values,
@@ -242,7 +289,17 @@ void gpu_rmsnorm(float *out, const float *x, const float *weights, int dim, int 
 }
 
 void gpu_matmul(float *out, const float *x, const float *weights, int n, int rows, int batch) {
-    matvec<<<dim3(blocks(rows, warps), batch), threads>>>(out, x, weights, n, rows);
+    // Use only complete tiles so every warp participates in both barriers.
+    // At smaller batches, keep more blocks in flight by limiting reuse.
+    if (n % threads != 0 || rows % tile_rows != 0 || batch % warps != 0) {
+        matvec<<<dim3(blocks(rows, warps), batch), threads>>>(out, x, weights, n, rows);
+    } else if (batch >= 32 && batch % (4 * warps) == 0) {
+        launch_tiled<4>(out, x, weights, n, rows, batch);
+    } else if (batch % (2 * warps) == 0) {
+        launch_tiled<2>(out, x, weights, n, rows, batch);
+    } else {
+        launch_tiled<1>(out, x, weights, n, rows, batch);
+    }
     CUDA(cudaGetLastError());
 }
 
