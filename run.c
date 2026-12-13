@@ -29,16 +29,27 @@ typedef struct {
     int seq_len; // max sequence length
 } Config;
 
+#if defined(ACT_INT8) && !defined(WEIGHT_INT8)
+#error "ACT_INT8 requires WEIGHT_INT8"
+#endif
+
 // The flags select the in-memory representation of an FP32 checkpoint
 #if defined(WEIGHT_INT8) && defined(WEIGHT_FP16)
 #error "Select either WEIGHT_INT8 or WEIGHT_FP16"
 #endif
 #ifdef WEIGHT_INT8
-// One FP32 scale per 64 signed bytes. Vector loads start on multiples
+// One FP32 scale per 64 weight codes. Vector loads start on multiples
 // of 16 within a row, so no load crosses a scale boundary
 enum { Q8_GROUP = 64 };
+#ifdef ACT_INT8
+typedef uint8_t WeightCode;
+enum { Q8_ZERO = 128 };
+#else
+typedef int8_t WeightCode;
+enum { Q8_ZERO = 0 };
+#endif
 typedef struct {
-    int8_t q[Q8_GROUP];
+    WeightCode q[Q8_GROUP];
     float scale;
 } Weight;
 typedef float NormWeight;
@@ -47,7 +58,7 @@ typedef float NormWeight;
 static inline int weight_stride(int n) { return 1 + (n - 1) / Q8_GROUP; }
 static inline float weight_at(const Weight *row, int j) {
     const Weight *g = row + j / Q8_GROUP;
-    return g->q[j % Q8_GROUP] * g->scale;
+    return (g->q[j % Q8_GROUP] - Q8_ZERO) * g->scale;
 }
 #else
 #ifdef WEIGHT_FP16
@@ -250,7 +261,7 @@ static void read_floats(FILE *file, float *dst, size_t n) {
     }
 }
 
-// Use a symmetric range so an all-zero block needs no special zero point
+// The same zero point applies even to an all-zero block
 static Weight *pack_matrix(FILE *file, Weight **next, float *row, size_t rows, int n) {
     Weight *first = *next;
     for (size_t i = 0; i < rows; i++) {
@@ -276,8 +287,8 @@ static Weight *pack_matrix(FILE *file, Weight **next, float *row, size_t rows, i
             // A vanishing scale cannot be inverted safely
             float factor = peak >= 0x1p-120f ? 127.0f / peak : 0.0f;
             for (int k = 0; k < len; k++)
-                g->q[k] = (int8_t) nearbyintf(row[j + k] * factor);
-            if (len < Q8_GROUP) memset(g->q + len, 0, Q8_GROUP - len);
+                g->q[k] = Q8_ZERO + (int8_t) nearbyintf(row[j + k] * factor);
+            if (len < Q8_GROUP) memset(g->q + len, Q8_ZERO, Q8_GROUP - len);
             j += len;
         }
     }
@@ -373,7 +384,17 @@ void build_transformer(Transformer *t, char* checkpoint_path) {
     malloc_run_state(&t->state, &t->config);
 }
 
+#ifdef ACT_INT8
+static void *quant_buffer;
+static size_t quant_bytes;
+#endif
+
 void free_transformer(Transformer* t) {
+#ifdef ACT_INT8
+    free(quant_buffer);
+    quant_buffer = NULL;
+    quant_bytes = 0;
+#endif
 #if defined(WEIGHT_FP16) || defined(WEIGHT_INT8)
     free(t->data);
 #else
@@ -526,6 +547,166 @@ static void pool_bind(int id) {
 
 // ---- kernel layer ----------------------------------------------------------
 
+#ifdef ACT_INT8
+// VNNI multiplies unsigned weights (q + 128) by signed activations.
+// Correct the offset once per input group before converting back to FP32.
+_Static_assert(Q8_GROUP == 64, "VNNI consumes 64 weights per vector");
+typedef struct {
+    int8_t q[Q8_GROUP];
+    int32_t bias;
+    float scale;
+} Activation;
+
+static inline Activation quantize_input(const float *x, int len) {
+    Activation a;
+    float peak = 0.0f;
+    for (int j = 0; j < len; j++) peak = fmaxf(peak, fabsf(x[j]));
+    a.scale = peak / 127.0f;
+    float factor = peak >= 0x1p-120f ? 127.0f / peak : 0.0f;
+    int sum = 0;
+    for (int j = 0; j < len; j++) {
+        a.q[j] = (int8_t) nearbyintf(x[j] * factor);
+        sum += a.q[j];
+    }
+    if (len < Q8_GROUP) memset(a.q + len, 0, Q8_GROUP - len);
+    a.bias = -Q8_ZERO * sum;
+    return a;
+}
+
+#ifdef __AVX512VNNI__
+// One 32-bit lane per sequence. Each lane consumes four features at a time.
+typedef struct {
+    int32_t words[Q8_GROUP / 4][16];
+    int32_t bias[16];
+    float scale[16];
+} ActivationTile;
+
+static inline __attribute__((always_inline)) void dot_int8_tile(
+        float *out, const ActivationTile *x, const Weight *w,
+        int groups, int d, int rows, __mmask16 mask) {
+    __m512 sums[8] = {0};
+    for (int g = 0; g < groups; g++) {
+        __m512i dots[8];
+        for (int r = 0; r < rows; r++) dots[r] = _mm512_loadu_si512(x[g].bias);
+        for (int j = 0; j < Q8_GROUP / 4; j++) {
+            __m512i a = _mm512_loadu_si512(x[g].words[j]);
+            for (int r = 0; r < rows; r++) {
+                int32_t q;
+                memcpy(&q, w[(long) r * groups + g].q + 4*j, sizeof(q));
+                dots[r] = _mm512_dpbusd_epi32(dots[r], _mm512_set1_epi32(q), a);
+            }
+        }
+        __m512 sx = _mm512_loadu_ps(x[g].scale);
+        for (int r = 0; r < rows; r++) {
+            __m512 sw = _mm512_set1_ps(w[(long) r * groups + g].scale);
+            sums[r] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(dots[r]), _mm512_mul_ps(sx, sw), sums[r]);
+        }
+    }
+    if (d > INT_MAX / 15) {
+        // Scatter offsets are signed 32-bit indices
+        for (int r = 0; r < rows; r++) {
+            float values[16];
+            _mm512_storeu_ps(values, sums[r]);
+            for (int b = 0; b < 16; b++)
+                if (mask & (1u << b)) out[(long)b*d + r] = values[b];
+        }
+        return;
+    }
+    __m512i index = _mm512_mullo_epi32(_mm512_set1_epi32(d),
+        _mm512_set_epi32(15,14,13,12,11,10,9,8,7,6,5,4,3,2,1,0));
+    for (int r = 0; r < rows; r++)
+        _mm512_mask_i32scatter_ps(out + r, mask, index, sums[r], 4);
+}
+#endif
+
+// The pool consumes one immutable scratch buffer until dispatch completes.
+static void pack_activations(const float *x, int n, int B) {
+    int groups = weight_stride(n);
+    size_t bytes = (size_t) B * groups * sizeof(Activation);
+#ifdef __AVX512VNNI__
+    if (B >= 8) bytes = ((B + 15L) / 16) * groups * sizeof(ActivationTile);
+#endif
+    if (bytes > quant_bytes) {
+        free(quant_buffer);
+        quant_buffer = malloc(bytes);
+        if (!quant_buffer) { fprintf(stderr, "Activation allocation failed\n"); exit(EXIT_FAILURE); }
+        quant_bytes = bytes;
+    }
+#ifdef __AVX512VNNI__
+    if (B >= 8) {
+        ActivationTile *tile = quant_buffer;
+        for (long b = 0; b < B; b += 16) {
+            int lanes = B - b < 16 ? B - b : 16;
+            for (int g = 0; g < groups; g++, tile++) {
+                int j = g * Q8_GROUP, len = n - j < Q8_GROUP ? n - j : Q8_GROUP;
+                if (lanes < 16) memset(tile, 0, sizeof(*tile));
+                for (int k = 0; k < lanes; k++) {
+                    Activation a = quantize_input(x + (long)(b+k)*n + j, len);
+                    tile->scale[k] = a.scale;
+                    tile->bias[k] = a.bias;
+                    for (int t = 0; t < Q8_GROUP / 4; t++)
+                        memcpy(&tile->words[t][k], a.q + 4*t, 4);
+                }
+            }
+        }
+        return;
+    }
+#endif
+    Activation *a = quant_buffer;
+    for (int b = 0; b < B; b++)
+        for (int j = 0; j < n; ) {
+            int len = n - j < Q8_GROUP ? n - j : Q8_GROUP;
+            *a++ = quantize_input(x + (long)b*n + j, len);
+            j += len;
+        }
+}
+
+static void matmul_int8(float *out, const Weight *w, int n, int d, int B, int lo, int hi) {
+    int groups = weight_stride(n);
+#ifdef __AVX512VNNI__
+    if (B >= 8) {
+        const ActivationTile *x = quant_buffer;
+        for (long b = 0; b < B; b += 16, x += groups) {
+            __mmask16 mask = B - b >= 16 ? 0xffff : (1u << (B - b)) - 1;
+            int i = lo;
+            for (; i <= hi - 8; i += 8)
+                dot_int8_tile(out + (long)b*d + i, x, w + (long)i*groups, groups, d, 8, mask);
+            for (; i < hi; i++)
+                dot_int8_tile(out + (long)b*d + i, x, w + (long)i*groups, groups, d, 1, mask);
+        }
+        return;
+    }
+#endif
+    // With few sequences use lanes along the feature axis. Apply each
+    // group's correction to just one lane ahead of the final reduction.
+    const Activation *inputs = quant_buffer;
+    for (int i = lo; i < hi; i++) {
+        const Weight *row = w + (long)i * groups;
+        for (int b = 0; b < B; b++) {
+            const Activation *a = inputs + (long)b * groups;
+#ifdef __AVX512VNNI__
+            __m512 sum = _mm512_setzero_ps();
+            for (int g = 0; g < groups; g++) {
+                __m512i bias = _mm512_maskz_set1_epi32(1, a[g].bias);
+                __m512i dot = _mm512_dpbusd_epi32(bias, _mm512_loadu_si512(row[g].q),
+                                                        _mm512_loadu_si512(a[g].q));
+                __m512 scale = _mm512_set1_ps(row[g].scale * a[g].scale);
+                sum = _mm512_fmadd_ps(_mm512_cvtepi32_ps(dot), scale, sum);
+            }
+            out[(long)b*d + i] = _mm512_reduce_add_ps(sum);
+#else
+            float sum = 0.0f;
+            for (int g = 0; g < groups; g++) {
+                int32_t dot = a[g].bias;
+                for (int j = 0; j < Q8_GROUP; j++) dot += row[g].q[j] * a[g].q[j];
+                sum += dot * (row[g].scale * a[g].scale);
+            }
+            out[(long)b*d + i] = sum;
+#endif
+        }
+    }
+}
+#else
 // One row of W shared by a small group of independent sequences
 // All callers pass a constant width so GCC can unroll the lane loop
 #ifdef __AVX512F__
@@ -740,6 +921,7 @@ void matmul_kernel(float* xout, const float* x, const Weight* w,
             dot_batch(xout + (long)b*d + i, x + (long)b*n, row, n, d, 1);
     }
 }
+#endif
 
 #ifdef KV_FP16
 static inline void cache_store(_Float16 *dst, const float *src, int n) {
@@ -843,6 +1025,9 @@ static void pool_chunk(const Task* t, int id, int n) {
             const Projection *p = &t->mm_proj[k];
             int d = p->d;
             int lo = (int) ((long) d * id / n), hi = (int) ((long) d * (id + 1) / n);
+#ifdef ACT_INT8
+            matmul_int8(p->out, p->w, t->mm_n, d, t->batch, lo, hi);
+#else
 #ifdef __AVX512F__
             if (t->mm_feat) {
                 matmul_kernel_feat(p->out, t->mm_x, p->w, t->mm_n, d, t->batch, lo, hi);
@@ -850,6 +1035,7 @@ static void pool_chunk(const Task* t, int id, int n) {
             }
 #endif
             matmul_kernel(p->out, t->mm_x, p->w, t->mm_n, d, t->batch, lo, hi);
+#endif
         }
     } else {
         // Never split the queries that consume the same cache entry
@@ -923,7 +1109,7 @@ static void pool_dispatch(void) {
     }
 }
 
-#ifdef __AVX512F__
+#if defined(__AVX512F__) && !defined(ACT_INT8)
 // Scratch for the feature-major path, grown on demand and shared by the pool
 static float *g_xf;
 static long g_xf_n;
@@ -941,6 +1127,9 @@ static void matmul_group(const float *x, int n, int B, const Projection *proj, i
     pool.task.kind = TASK_MATMUL;
     pool.task.batch = B;
     pool.task.mm_n = n;
+#ifdef ACT_INT8
+    pack_activations(x, n, B);
+#else
     pool.task.mm_feat = 0;
 #ifdef __AVX512F__
     // At 8 and 9 sequences the row kernel avoids the transpose at similar or lower cost
@@ -964,6 +1153,7 @@ static void matmul_group(const float *x, int n, int B, const Projection *proj, i
     }
 #endif
     pool.task.mm_x = x;
+#endif
     // Dispatch waits for all workers before the caller's descriptors expire
     pool.task.mm_proj = proj;
     pool.task.mm_count = count;
