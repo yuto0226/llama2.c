@@ -27,25 +27,35 @@ typedef struct {
     int seq_len; // max sequence length
 } Config;
 
+// -DWEIGHT_FP16 packs the standard FP32 checkpoint in memory only
+#ifdef WEIGHT_FP16
+#ifndef __FLT16_MANT_DIG__
+#error "WEIGHT_FP16 requires compiler support for _Float16"
+#endif
+typedef _Float16 Weight;
+#else
+typedef float Weight;
+#endif
+
 typedef struct {
     // token embedding table
-    float* token_embedding_table;    // (vocab_size, dim)
+    Weight* token_embedding_table;    // (vocab_size, dim)
     // weights for rmsnorms
-    float* rms_att_weight; // (layer, dim) rmsnorm weights
-    float* rms_ffn_weight; // (layer, dim)
+    Weight* rms_att_weight; // (layer, dim) rmsnorm weights
+    Weight* rms_ffn_weight; // (layer, dim)
     // weights for matmuls. note dim == n_heads * head_size
-    float* wq; // (layer, dim, n_heads * head_size)
-    float* wk; // (layer, dim, n_kv_heads * head_size)
-    float* wv; // (layer, dim, n_kv_heads * head_size)
-    float* wo; // (layer, n_heads * head_size, dim)
+    Weight* wq; // (layer, dim, n_heads * head_size)
+    Weight* wk; // (layer, dim, n_kv_heads * head_size)
+    Weight* wv; // (layer, dim, n_kv_heads * head_size)
+    Weight* wo; // (layer, n_heads * head_size, dim)
     // weights for ffn
-    float* w1; // (layer, hidden_dim, dim)
-    float* w2; // (layer, dim, hidden_dim)
-    float* w3; // (layer, hidden_dim, dim)
+    Weight* w1; // (layer, hidden_dim, dim)
+    Weight* w2; // (layer, dim, hidden_dim)
+    Weight* w3; // (layer, hidden_dim, dim)
     // final rmsnorm
-    float* rms_final_weight; // (dim,)
+    Weight* rms_final_weight; // (dim,)
     // (optional) classifier weights for the logits, on the last layer
-    float* wcls;
+    Weight* wcls;
 } TransformerWeights;
 
 // Build with -DKV_FP16 to reduce cache storage, keeping computation in FP32
@@ -82,9 +92,9 @@ typedef struct {
     Config config; // the hyperparameters of the architecture (the blueprint)
     TransformerWeights weights; // the weights of the model
     RunState state; // buffers for the "wave" of activations in the forward pass
-    // some more state needed to properly clean up the memory mapping (sigh)
-    int fd; // file descriptor for memory mapping
-    float* data; // memory mapped data pointer
+    // Checkpoint storage
+    int fd; // -1 when the weights live on the heap
+    Weight* data; // mapped FP32 checkpoint or packed FP16 payload
     ssize_t file_size; // size of the checkpoint file in bytes
 } Transformer;
 
@@ -128,12 +138,12 @@ void free_run_state(RunState* s) {
     free(s->value_cache);
 }
 
-void memory_map_weights(TransformerWeights *w, Config* p, float* ptr, int shared_weights) {
+void memory_map_weights(TransformerWeights *w, Config* p, Weight* ptr, int shared_weights) {
     int head_size = p->dim / p->n_heads;
     // make sure the multiplications below are done in 64bit to fit the parameter counts of 13B+ models
     unsigned long long n_layers = p->n_layers;
     w->token_embedding_table = ptr;
-    ptr += p->vocab_size * p->dim;
+    ptr += (long long) p->vocab_size * p->dim;
     w->rms_att_weight = ptr;
     ptr += n_layers * p->dim;
     w->wq = ptr;
@@ -154,13 +164,54 @@ void memory_map_weights(TransformerWeights *w, Config* p, float* ptr, int shared
     ptr += n_layers * p->dim * p->hidden_dim;
     w->rms_final_weight = ptr;
     ptr += p->dim;
-    ptr += p->seq_len * head_size / 2; // skip what used to be freq_cis_real (for RoPE)
-    ptr += p->seq_len * head_size / 2; // skip what used to be freq_cis_imag (for RoPE)
+    ptr += (long long) p->seq_len * head_size / 2; // skip what used to be freq_cis_real (for RoPE)
+    ptr += (long long) p->seq_len * head_size / 2; // skip what used to be freq_cis_imag (for RoPE)
     w->wcls = shared_weights ? w->token_embedding_table : ptr;
 }
 
+#ifdef WEIGHT_FP16
+// Stream the original file through a fixed-size buffer. The element offsets
+// stay the same, so tied embeddings still share storage with the classifier
+static Weight *read_fp16_weights(FILE *file, const Config *p, ssize_t bytes, int shared) {
+    if (bytes <= (ssize_t) sizeof(Config) || (bytes - sizeof(Config)) % sizeof(float) ||
+        p->dim <= 0 || p->hidden_dim <= 0 || p->n_layers <= 0 || p->vocab_size <= 0 ||
+        p->n_heads <= 0 || p->n_kv_heads <= 0 || p->seq_len <= 0 ||
+        p->dim % p->n_heads || p->n_heads % p->n_kv_heads ||
+        (p->dim / p->n_heads) % 2 || fseek(file, sizeof(Config), SEEK_SET) != 0) {
+        fprintf(stderr, "Invalid FP32 checkpoint\n");
+        exit(EXIT_FAILURE);
+    }
+    size_t count = (bytes - sizeof(Config)) / sizeof(float);
+    // Count dim-wide rows, excluding the legacy RoPE tables
+    unsigned long long dim = p->dim, hs = dim / p->n_heads;
+    unsigned long long per_layer = 2 + 2 * (dim + hs * p->n_kv_heads) + 3ULL * p->hidden_dim;
+    unsigned long long fixed = 1 + (unsigned long long) p->vocab_size * (shared ? 1 : 2);
+    unsigned long long rope = hs * p->seq_len;
+    unsigned long long rows = count >= rope ? (count - rope) / dim : 0;
+    if (rows < fixed || (unsigned) p->n_layers > (rows - fixed) / per_layer) {
+        fprintf(stderr, "Truncated FP32 checkpoint\n");
+        exit(EXIT_FAILURE);
+    }
+
+    Weight *packed = malloc(count * sizeof(Weight));
+    if (!packed) { fprintf(stderr, "Weight allocation failed\n"); exit(EXIT_FAILURE); }
+    enum { CHUNK = 16384 };
+    float buf[CHUNK];
+    for (size_t off = 0; off < count; ) {
+        size_t n = count - off < CHUNK ? count - off : CHUNK;
+        if (fread(buf, sizeof(float), n, file) != n) {
+            fprintf(stderr, "Failed to read weights\n");
+            exit(EXIT_FAILURE);
+        }
+        for (size_t i = 0; i < n; i++) packed[off + i] = (Weight) buf[i];
+        off += n;
+    }
+    return packed;
+}
+#endif
+
 void read_checkpoint(char* checkpoint, Config* config, TransformerWeights* weights,
-                     int* fd, float** data, ssize_t* file_size) {
+                     int* fd, Weight** data, ssize_t* file_size) {
     FILE *file = fopen(checkpoint, "rb");
     if (!file) { fprintf(stderr, "Couldn't open file %s\n", checkpoint); exit(EXIT_FAILURE); }
     // read in the config header
@@ -171,6 +222,12 @@ void read_checkpoint(char* checkpoint, Config* config, TransformerWeights* weigh
     // figure out the file size
     fseek(file, 0, SEEK_END); // move file pointer to end of file
     *file_size = ftell(file); // get the file size, in bytes
+#ifdef WEIGHT_FP16
+    *fd = -1;
+    *data = read_fp16_weights(file, config, *file_size, shared_weights);
+    fclose(file);
+    Weight *weights_ptr = *data;
+#else
     fclose(file);
     // memory map the Transformer weights into the data pointer
     *fd = open(checkpoint, O_RDONLY); // open in read only mode
@@ -178,6 +235,7 @@ void read_checkpoint(char* checkpoint, Config* config, TransformerWeights* weigh
     *data = mmap(NULL, *file_size, PROT_READ, MAP_PRIVATE, *fd, 0);
     if (*data == MAP_FAILED) { fprintf(stderr, "mmap failed!\n"); exit(EXIT_FAILURE); }
     float* weights_ptr = *data + sizeof(Config)/sizeof(float);
+#endif
     memory_map_weights(weights, config, weights_ptr, shared_weights);
 }
 
@@ -189,9 +247,13 @@ void build_transformer(Transformer *t, char* checkpoint_path) {
 }
 
 void free_transformer(Transformer* t) {
+#ifdef WEIGHT_FP16
+    free(t->data);
+#else
     // close the memory mapping
     if (t->data != MAP_FAILED) { munmap(t->data, t->file_size); }
     if (t->fd != -1) { close(t->fd); }
+#endif
     // free the RunState buffers
     free_run_state(&t->state);
 }
@@ -199,7 +261,7 @@ void free_transformer(Transformer* t) {
 // ----------------------------------------------------------------------------
 // neural net blocks; the dynamics of the Transformer
 
-void rmsnorm(float* o, float* x, float* weight, int size) {
+void rmsnorm(float* o, float* x, const Weight* weight, int size) {
     // calculate sum of squares
     float ss = 0.0f;
     for (int j = 0; j < size; j++) {
@@ -264,7 +326,7 @@ void softmax(float* x, int size) {
 // A projection has its own output stride, including when kv_dim differs from dim
 typedef struct {
     float *out;
-    const float *w;
+    const Weight *w;
     int d;
 } Projection;
 
@@ -339,10 +401,40 @@ static void pool_bind(int id) {
 
 // One row of W shared by a small group of independent sequences
 // All callers pass a constant width so GCC can unroll the lane loop
-static inline void dot_batch(float *out, const float *x, const float *row,
+#ifdef __AVX512F__
+static inline __m512 load_weights(const Weight *p) {
+#ifdef WEIGHT_FP16
+    return _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i_u*) p));
+#else
+    return _mm512_loadu_ps(p);
+#endif
+}
+#endif
+
+static inline void dot_batch(float *out, const float *x, const Weight *row,
                              int n, int d, int width) {
     float sum[8] = {0};
-    for (int j = 0; j < n; ++j) {
+    int j = 0;
+#if defined(WEIGHT_FP16) && defined(__AVX512F__)
+    // Widen each group of weights once and share it across the batch
+    __m512 a[8] = {0}, b[8] = {0};
+    for (; j + 32 <= n; j += 32) {
+        __m512 w0 = load_weights(row + j), w1 = load_weights(row + j + 16);
+        for (int k = 0; k < width; k++) {
+            const float *p = x + (long) k * n + j;
+            a[k] = _mm512_fmadd_ps(w0, _mm512_loadu_ps(p), a[k]);
+            b[k] = _mm512_fmadd_ps(w1, _mm512_loadu_ps(p + 16), b[k]);
+        }
+    }
+    if (j + 16 <= n) {
+        __m512 w0 = load_weights(row + j);
+        for (int k = 0; k < width; k++)
+            a[k] = _mm512_fmadd_ps(w0, _mm512_loadu_ps(x + (long) k * n + j), a[k]);
+        j += 16;
+    }
+    for (int k = 0; k < width; k++) sum[k] = _mm512_reduce_add_ps(_mm512_add_ps(a[k], b[k]));
+#endif
+    for (; j < n; ++j) {
         float weight = row[j];
         for (int k = 0; k < width; ++k)
             sum[k] += weight * x[(long)k * n + j];
@@ -361,29 +453,48 @@ static inline void dot_batch(float *out, const float *x, const float *row,
 // each feature needs at most two loads. For 24 sequences those are one
 // ZMM and one YMM. Only the last scatter can have padded lanes
 static inline __attribute__((always_inline)) void feat_rows(
-        float* out, const float* x, const float* w, int n, int d,
+        float* out, const float* x, const Weight* w, int n, int d,
         int width, int rows, __m512i off, __mmask16 last) {
     const int full = width / 16;
     __m512 a[8][FEAT_GMAX] = {0};
     __m256 tail[8] = {0};
-    for (int j = 0; j < n; j++) {
-        const float *p = x + (long) j * width;
-        for (int g = 0; g < full; g++) {
-            __m512 xv = _mm512_loadu_ps(p + 16 * g);
-            for (int u = 0; u < rows; u++)
-                a[u][g] = _mm512_fmadd_ps(_mm512_set1_ps(w[j + (long) u * n]), xv, a[u][g]);
+    for (int first = 0; first < n; ) {
+#ifdef WEIGHT_FP16
+        // Widen a small panel once instead of converting each broadcast
+        enum { stride = 128 };
+        float block[8 * stride];
+        const int len = n - first < stride ? n - first : stride;
+        for (int u = 0; u < rows; u++) {
+            const Weight *p = w + (long) u * n + first;
+            int j = 0;
+            for (; j + 16 <= len; j += 16)
+                _mm512_storeu_ps(block + u * stride + j, load_weights(p + j));
+            for (; j < len; j++) block[u * stride + j] = p[j];
         }
-        if (width == 24) {
-            __m256 xv = _mm256_loadu_ps(p + 16 * full);
-            for (int u = 0; u < rows; u++) {
-                __m256 wb = _mm256_set1_ps(w[j + (long) u * n]);
-#ifdef __FMA__
-                tail[u] = _mm256_fmadd_ps(wb, xv, tail[u]);
 #else
-                tail[u] = _mm256_add_ps(_mm256_mul_ps(wb, xv), tail[u]);
+        const int stride = n, len = n;
+        const float *block = w;
 #endif
+        for (int j = 0; j < len; j++) {
+            const float *p = x + (long) (first + j) * width;
+            for (int g = 0; g < full; g++) {
+                __m512 xv = _mm512_loadu_ps(p + 16 * g);
+                for (int u = 0; u < rows; u++)
+                    a[u][g] = _mm512_fmadd_ps(_mm512_set1_ps(block[j + (long) u * stride]), xv, a[u][g]);
+            }
+            if (width == 24) {
+                __m256 xv = _mm256_loadu_ps(p + 16 * full);
+                for (int u = 0; u < rows; u++) {
+                    __m256 wb = _mm256_set1_ps(block[j + (long) u * stride]);
+#ifdef __FMA__
+                    tail[u] = _mm256_fmadd_ps(wb, xv, tail[u]);
+#else
+                    tail[u] = _mm256_add_ps(_mm256_mul_ps(wb, xv), tail[u]);
+#endif
+                }
             }
         }
+        first += len;
     }
     // Output is still [B][d], with no padding between sequences
     for (int u = 0; u < rows; u++) {
@@ -399,7 +510,7 @@ static inline __attribute__((always_inline)) void feat_rows(
 
 // Both width and row count are compile-time constants in each inner loop
 static inline __attribute__((always_inline)) void feat_block(
-        float* xout, const float* x, const float* w, int n, int d,
+        float* xout, const float* x, const Weight* w, int n, int d,
         int lo, int hi, int width, int B) {
     __m512i off = _mm512_mullo_epi32(_mm512_set1_epi32(d),
                      _mm512_setr_epi32(0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15));
@@ -411,7 +522,7 @@ static inline __attribute__((always_inline)) void feat_block(
         feat_rows(xout + lo, x, w + (long) lo * n, n, d, width, 1, off, last);
 }
 
-static void matmul_kernel_feat(float* xout, const float* x, const float* w,
+static void matmul_kernel_feat(float* xout, const float* x, const Weight* w,
                                int n, int d, int B, int lo, int hi) {
     if (B <= 16)      feat_block(xout, x, w, n, d, lo, hi, 16, B);
     else if (B <= 24) feat_block(xout, x, w, n, d, lo, hi, 24, B);
@@ -420,13 +531,13 @@ static void matmul_kernel_feat(float* xout, const float* x, const float* w,
 
 // Three rows by eight sequences leave room for weights and an input
 // alongside the 24 vector accumulators. The caller handles partial tiles
-static inline void dot_tile(float *out, const float *x, const float *w,
+static inline void dot_tile(float *out, const float *x, const Weight *w,
                             int n, int d) {
     __m512 a[8] = {0}, b[8] = {0}, c[8] = {0};
     for (int j = 0; j < n; j += 16) {
-        __m512 w0 = _mm512_loadu_ps(w + j);
-        __m512 w1 = _mm512_loadu_ps(w + n + j);
-        __m512 w2 = _mm512_loadu_ps(w + 2L*n + j);
+        __m512 w0 = load_weights(w + j);
+        __m512 w1 = load_weights(w + n + j);
+        __m512 w2 = load_weights(w + 2L*n + j);
         #pragma GCC unroll 8
         for (int k = 0; k < 8; ++k) {
             __m512 v = _mm512_loadu_ps(x + (long)k*n + j);
@@ -445,15 +556,19 @@ static inline void dot_tile(float *out, const float *x, const float *w,
 }
 #endif
 
-void matmul_kernel(float* xout, const float* x, const float* w,
+void matmul_kernel(float* xout, const float* x, const Weight* w,
                    int n, int d, int B, int lo, int hi) {
-    // Specialize the common single-sequence shape, leaving SIMD selection to GCC
+    // Keep the compiler-vectorized FP32 loop for a single sequence
     if (B == 1) {
         for (int i = lo; i < hi; ++i) {
-            const float *row = w + (long)i * n;
+            const Weight *row = w + (long)i * n;
+#if defined(WEIGHT_FP16) && defined(__AVX512F__)
+            dot_batch(xout + i, x, row, n, d, 1);
+#else
             float sum = 0.0f;
             for (int j = 0; j < n; ++j) sum += row[j] * x[j];
             xout[i] = sum;
+#endif
         }
         return;
     }
@@ -468,7 +583,7 @@ void matmul_kernel(float* xout, const float* x, const float* w,
     }
 #endif
     for (int i = lo; i < hi; i++) {
-        const float* row = w + (long) i * n;
+        const Weight* row = w + (long) i * n;
         // Consume groups from largest to smallest. Only one lane can remain
         int b = 0;
         for (; b <= B - 8; b += 8)
@@ -715,7 +830,7 @@ static void matmul_group(const float *x, int n, int B, const Projection *proj, i
     pool_dispatch();
 }
 
-void matmul(float* xout, float* x, float* w, int n, int d, int B) {
+void matmul(float* xout, float* x, const Weight* w, int n, int d, int B) {
     const Projection single = {xout, w, d};
     matmul_group(x, n, B, &single, 1);
 }
@@ -733,8 +848,12 @@ float* forward_batch(Transformer* transformer, int* tokens, int pos, int B) {
     long kv_seq = (long) p->n_layers * p->seq_len * kv_dim;   // per-sequence cache
 
     for (int b = 0; b < B; b++) {
-        memcpy(s->x + (long) b * dim,
-               w->token_embedding_table + (long) tokens[b] * dim, dim * sizeof(float));
+        const Weight *embedding = w->token_embedding_table + (long) tokens[b] * dim;
+#ifdef WEIGHT_FP16
+        for (int i = 0; i < dim; i++) s->x[(long) b * dim + i] = embedding[i];
+#else
+        memcpy(s->x + (long) b * dim, embedding, dim * sizeof(float));
+#endif
     }
 
     for (unsigned long long l = 0; l < p->n_layers; l++) {
