@@ -1,22 +1,19 @@
 #!/usr/bin/env bash
-# Where does the time go at T threads? Symbol breakdown plus counters.
-#   bench/profile.sh [model.bin] [n_tokens] [threads]
-set -u
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-MODEL="${1:-stories110M.bin}"
-N="${2:-48}"
-T="${3:-8}"
-cd "$ROOT"
+# Cycles against instructions, which is what tells memory stalls from real
+# work. Only these two events, so the counters are exact: asking for more
+# makes perf time-share them and report extrapolated values.
+#   bench/profile.sh [model.bin] [n_tokens] [threads] [batch]
+. "$(dirname "$0")/lib.sh"
+command -v perf >/dev/null || { echo "perf not found; run this on a cluster node" >&2; exit 1; }
 
-gcc -Ofast -march=native -pthread -g -fno-omit-frame-pointer -o run_prof run.c -lm
+T="${3:-8}"
+B="${4:-1}"
+
+gcc -Ofast -march=native -pthread -g -o run_prof run.c -lm
 
 for t in 1 "$T"; do
-  echo "########## POOL_THREADS=$t ##########"
-  POOL_THREADS=$t perf stat -e cycles,instructions,stalled-cycles-backend,cache-misses,LLC-load-misses \
-    ./run_prof "$MODEL" -t 0 -n "$N" -s 42 2>&1 | grep -E "tok/s|cycles|instructions|misses|seconds|insn"
-  echo "--- top symbols ---"
-  POOL_THREADS=$t perf record -q -F 999 -g -o "perf_$t.data" \
-    ./run_prof "$MODEL" -t 0 -n "$N" -s 42 >/dev/null 2>&1
-  perf report -i "perf_$t.data" --stdio --no-children --percent-limit 1 2>/dev/null \
-    | grep -E '^ +[0-9]' | head -8
+  echo "########## POOL_THREADS=$t  B=$B ##########"
+  POOL_THREADS=$t perf stat -e cycles,instructions \
+    ./run_prof "$MODEL" -t 0 -n "$N" -s "$SEED" -b "$B" 2>&1 \
+    | grep -E "tok/s|cycles|instructions|insn|seconds time"
 done
