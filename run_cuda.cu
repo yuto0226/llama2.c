@@ -168,22 +168,17 @@ __global__ void matvec(Op op, const float *x, int n) {
 
 constexpr int tile_rows = 2;
 
-// The block loads each weight once for a tile of sequences. Each warp
-// computes several dot products in parallel, preserving matvec's order
-// of FP32 operations within each lane and across the warp.
-template<int seq_per_warp, typename Op>
-__global__ void matmul_tiled(Op op, const float *x, int n) {
+// Load both rows once per block. Each warp keeps the same operation
+// order as matvec for every dot product in the tile.
+template<int seq_per_warp>
+__device__ void tile_dots(float (&sums)[seq_per_warp][tile_rows], const float *x,
+                          int n, int first, const float *w0, const float *w1) {
+    static_assert(tile_rows == 2);
     __shared__ float tile[tile_rows][threads];
     int t = threadIdx.x, lane = t % lanes;
-    int row = blockIdx.x * tile_rows;
-    auto [out, w, rows] = select_projection(op, row);
-    int first = (blockIdx.y * warps + t / lanes) * seq_per_warp;
-    float sums[seq_per_warp][tile_rows] = {};
-
     for (int k = 0; k < n; k += threads) {
-        #pragma unroll
-        for (int r = 0; r < tile_rows; r++)
-            tile[r][t] = w[(size_t)(row + r) * n + k + t];
+        tile[0][t] = w0[k + t];
+        tile[1][t] = w1[k + t];
         __syncthreads();
 
         #pragma unroll
@@ -198,6 +193,17 @@ __global__ void matmul_tiled(Op op, const float *x, int n) {
         }
         __syncthreads(); // all warps must finish reading before the next load
     }
+}
+
+template<int seq_per_warp, typename Op>
+__global__ void matmul_tiled(Op op, const float *x, int n) {
+    int t = threadIdx.x, lane = t % lanes;
+    int row = blockIdx.x * tile_rows;
+    auto [out, w, rows] = select_projection(op, row);
+    int first = (blockIdx.y * warps + t / lanes) * seq_per_warp;
+    float sums[seq_per_warp][tile_rows] = {};
+    const float *w0 = w + (size_t)row * n;
+    tile_dots(sums, x, n, first, w0, w0 + n);
     #pragma unroll
     for (int s = 0; s < seq_per_warp; s++) {
         #pragma unroll
@@ -208,20 +214,71 @@ __global__ void matmul_tiled(Op op, const float *x, int n) {
     }
 }
 
+__device__ float activate(float gate, float up) {
+    return (gate / (1.0f + expf(-gate))) * up;
+}
+
+// A warp computes matching gate and up rows from the same input.
+// The two reductions meet in lane zero for the SwiGLU operation.
+__global__ void ffn_matvec(float *out, const float *x, const float *gate, const float *up,
+                           int n, int hidden) {
+    int row = blockIdx.x * warps + threadIdx.x / lanes;
+    if (row >= hidden) return;
+    int lane = threadIdx.x % lanes;
+    const float *a = x + (size_t)blockIdx.y * n;
+    size_t base = (size_t)row * n;
+    float g = 0.0f, u = 0.0f;
+    for (int j = lane; j < n; j += lanes) {
+        float v = a[j];
+        g += v * gate[base + j];
+        u += v * up[base + j];
+    }
+    g = warp_sum(g);
+    u = warp_sum(u);
+    if (lane == 0) out[(size_t)blockIdx.y * hidden + row] = activate(g, u);
+}
+
+// Here the two weight rows in the tile belong to different matrices.
+template<int seq_per_warp>
+__global__ void ffn_tiled(float *out, const float *x, const float *gate, const float *up,
+                          int n, int hidden) {
+    int row = blockIdx.x;
+    int first = (blockIdx.y * warps + threadIdx.x / lanes) * seq_per_warp;
+    size_t base = (size_t)row * n;
+    float sums[seq_per_warp][tile_rows] = {};
+    tile_dots(sums, x, n, first, gate + base, up + base);
+
+    #pragma unroll
+    for (int s = 0; s < seq_per_warp; s++) {
+        float g = warp_sum(sums[s][0]);
+        float u = warp_sum(sums[s][1]);
+        if (threadIdx.x % lanes == 0)
+            out[(size_t)(first + s) * hidden + row] = activate(g, u);
+    }
+}
+
 template<int seq_per_warp, typename Op>
 void launch_tiled(Op op, const float *x, int n, int rows, int batch) {
     dim3 grid(rows / tile_rows, batch / (warps * seq_per_warp));
     matmul_tiled<seq_per_warp><<<grid, threads>>>(op, x, n);
 }
 
+// Zero selects the warp-per-output path for partial input or batch tiles.
+int sequences_per_warp(int n, int batch) {
+    if (n % threads != 0 || batch % warps != 0) return 0;
+    if (batch >= 32 && batch % (4 * warps) == 0) return 4;
+    return batch % (2 * warps) == 0 ? 2 : 1;
+}
+
 template<typename Op>
 void project(Op op, const float *x, int n, int rows, int batch, bool aligned) {
     // Only use tiles that lie entirely inside one projection.
-    if (n % threads != 0 || !aligned || batch % warps != 0) {
+    int size = aligned ? sequences_per_warp(n, batch) : 0;
+    if (size == 0) {
         matvec<<<dim3(blocks(rows, warps), batch), threads>>>(op, x, n);
-    } else if (batch >= 32 && batch % (4 * warps) == 0) {
+    } else if (size == 4) {
         launch_tiled<4>(op, x, n, rows, batch);
-    } else if (batch % (2 * warps) == 0) {
+    } else if (size == 2) {
         launch_tiled<2>(op, x, n, rows, batch);
     } else {
         launch_tiled<1>(op, x, n, rows, batch);
@@ -306,8 +363,7 @@ __global__ void swiglu(float *gate, const float *up, int n) {
     int j = blockIdx.x * blockDim.x + threadIdx.x;
     if (j >= n) return;
     size_t i = (size_t)blockIdx.y * n + j;
-    float v = gate[i];
-    gate[i] = (v / (1.0f + expf(-v))) * up[i];
+    gate[i] = activate(gate[i], up[i]);
 }
 } // namespace
 
@@ -364,6 +420,20 @@ void gpu_attention(float *out, float *scores, const float *q, const float *keys,
 
 void gpu_add(float *x, const float *residual, int dim, int batch) {
     add<<<dim3(blocks(dim), batch), threads>>>(x, residual, dim);
+    CUDA(cudaGetLastError());
+}
+
+void gpu_ffn_swiglu(float *out, const float *x, const float *gate, const float *up,
+                    int n, int hidden, int batch) {
+    int size = sequences_per_warp(n, batch);
+    if (size == 0) {
+        ffn_matvec<<<dim3(blocks(hidden, warps), batch), threads>>>(out, x, gate, up, n, hidden);
+    } else {
+        dim3 grid(hidden, batch / (warps * size));
+        if (size == 4) ffn_tiled<4><<<grid, threads>>>(out, x, gate, up, n, hidden);
+        else if (size == 2) ffn_tiled<2><<<grid, threads>>>(out, x, gate, up, n, hidden);
+        else ffn_tiled<1><<<grid, threads>>>(out, x, gate, up, n, hidden);
+    }
     CUDA(cudaGetLastError());
 }
 

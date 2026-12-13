@@ -136,7 +136,9 @@ typedef struct {
     float *xb; // same, but inside a residual branch (dim,)
     float *xb2; // an additional buffer just for convenience (dim,)
     float *hb; // buffer for hidden dimension in the ffn (hidden_dim,)
+#ifndef USE_CUDA
     float *hb2; // buffer for hidden dimension in the ffn (hidden_dim,)
+#endif
     float *q; // query (dim,)
     float *kb; // batched key  staging (B, kv_dim)
     float *vb; // batched value staging (B, kv_dim)
@@ -195,7 +197,9 @@ void malloc_run_state(RunState* s, Config* p) {
     s->xb  = state_alloc(B * p->dim, sizeof(float));
     s->xb2 = state_alloc(B * p->dim, sizeof(float));
     s->hb  = state_alloc(B * p->hidden_dim, sizeof(float));
+#ifndef USE_CUDA
     s->hb2 = state_alloc(B * p->hidden_dim, sizeof(float));
+#endif
     s->q   = state_alloc(B * p->dim, sizeof(float));
     s->kb  = state_alloc(B * kv_dim, sizeof(float));
     s->vb  = state_alloc(B * kv_dim, sizeof(float));
@@ -203,7 +207,10 @@ void malloc_run_state(RunState* s, Config* p) {
     s->value_cache = state_alloc(B * p->n_layers * p->seq_len * kv_dim, sizeof(*s->value_cache));
     s->att    = state_alloc(B * p->n_heads * p->seq_len, sizeof(float));
     s->logits = state_alloc(B * p->vocab_size, sizeof(float));
-    if (!s->x || !s->xb || !s->xb2 || !s->hb || !s->hb2 || !s->q || !s->kb || !s->vb
+    if (!s->x || !s->xb || !s->xb2 || !s->hb || !s->q || !s->kb || !s->vb
+#ifndef USE_CUDA
+     || !s->hb2
+#endif
      || !s->key_cache || !s->value_cache || !s->att || !s->logits) {
         fprintf(stderr, "malloc failed!\n");
         exit(EXIT_FAILURE);
@@ -215,7 +222,9 @@ void free_run_state(RunState* s) {
     state_free(s->xb);
     state_free(s->xb2);
     state_free(s->hb);
+#ifndef USE_CUDA
     state_free(s->hb2);
+#endif
     state_free(s->q);
     state_free(s->kb);
     state_free(s->vb);
@@ -559,9 +568,8 @@ static void forward_device(Transformer *transformer, int *tokens, int pos, int B
         gpu_add(s->x, s->xb2, dim, B);
 
         gpu_rmsnorm(s->xb, s->x, w->rms_ffn_weight + l * dim, dim, B);
-        gpu_matmul(s->hb, s->xb, w->w1 + l * hidden * dim, dim, hidden, B);
-        gpu_matmul(s->hb2, s->xb, w->w3 + l * hidden * dim, dim, hidden, B);
-        gpu_swiglu(s->hb, s->hb2, hidden, B);
+        gpu_ffn_swiglu(s->hb, s->xb, w->w1 + l * hidden * dim, w->w3 + l * hidden * dim,
+                       dim, hidden, B);
         gpu_matmul(s->xb, s->hb, w->w2 + l * dim * hidden, hidden, dim, B);
         gpu_add(s->x, s->xb, dim, B);
     }

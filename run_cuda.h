@@ -27,6 +27,8 @@ void gpu_attention(float *out, float *scores, const float *q, const float *keys,
                    int heads, int kv_heads, int head_size, int seq_len, size_t cache_stride,
                    int pos, int batch);
 void gpu_add(float *x, const float *residual, int dim, int batch);
+void gpu_ffn_swiglu(float *out, const float *x, const float *gate, const float *up,
+                    int n, int hidden, int batch);
 void gpu_swiglu(float *gate, const float *up, int dim, int batch);
 
 #ifdef __cplusplus
