@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 /* Inference for Llama-2 Transformer model in pure C */
 
 #include <stdio.h>
@@ -214,19 +215,219 @@ void softmax(float* x, int size) {
     }
 }
 
-void matmul(float* xout, float* x, float* w, int n, int d) {
-    // W (d,n) @ x (n,) -> xout (d,)
-    // by far the most amount of time is spent inside this little function
-    int i;
-    #pragma omp parallel for private(i)
-    for (i = 0; i < d; i++) {
+// Persistent thread pool, replacing OpenMP's fork/join.
+//
+// Waiting is yield-then-block with no spinning by default: the parallel
+// regions are short and memory-bound, so a thread that finished early and
+// spins steals bandwidth from the threads still working.
+//
+// Env: POOL_THREADS=<n>  (default: physical cores)
+//      POOL_BIND=none    (default: bind to physical cores first)
+//      POOL_SPINS=<n>    (default 0; PAUSEs before yielding)
+
+#include <pthread.h>
+#include <stdatomic.h>
+#include <sched.h>
+#include <limits.h>
+#include <linux/futex.h>
+#include <sys/syscall.h>
+#if defined(__x86_64__) || defined(__i386__)
+  #include <immintrin.h>
+  #define POOL_PAUSE() _mm_pause()
+#else
+  #define POOL_PAUSE() sched_yield()
+#endif
+
+#define POOL_MAX 256
+
+typedef enum { TASK_MATMUL = 1, TASK_ATTN } TaskKind;
+
+typedef struct {
+    TaskKind kind;
+    // TASK_MATMUL
+    float *mm_xout; const float *mm_x, *mm_w; int mm_n, mm_d;
+    // TASK_ATTN
+    float *at_q, *at_att, *at_xb, *at_kc, *at_vc;
+    int at_head_size, at_seq_len, at_kv_dim, at_kv_mul, at_loff, at_pos, at_heads;
+} Task;
+
+typedef struct {
+    int nthreads;                   // counting the calling thread as worker 0
+    pthread_t tid[POOL_MAX];
+    int wid[POOL_MAX];
+    Task task;
+    _Atomic unsigned gen;           // bumped once per parallel region (futex word)
+    _Atomic int done;               // workers finished with the current region
+    _Atomic int sleepers;           // workers blocked in futex, to skip the wake syscall
+    _Atomic int stop;
+    int spins;                      // PAUSEs before falling back to yield
+    int inited;
+} Pool;
+
+static Pool pool;
+
+static long futex_op(_Atomic unsigned* w, int op, unsigned val) {
+    return syscall(SYS_futex, (unsigned*) w, op, val, NULL, NULL, 0);
+}
+
+static int pool_smt_active(void) {
+    int v = 0;
+    FILE* f = fopen("/sys/devices/system/cpu/smt/active", "r");
+    if (f) { if (fscanf(f, "%d", &v) != 1) v = 0; fclose(f); }
+    return v;
+}
+
+// SMT siblings are adjacent pairs here: (0,1) (2,3) ... so physical cores are
+// the even CPUs. Fill those first, then the siblings.
+static int pool_cpu_for(int id, int ncpu, int smt) {
+    if (!smt) return id % ncpu;
+    int nphys = ncpu / 2;
+    return (id < nphys) ? 2 * id : 2 * (id - nphys) + 1;
+}
+
+static void pool_bind(int id) {
+    const char* b = getenv("POOL_BIND");
+    if (b && strcmp(b, "none") == 0) return;
+    int ncpu = (int) sysconf(_SC_NPROCESSORS_ONLN);
+    if (ncpu < 1) return;
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    CPU_SET(pool_cpu_for(id, ncpu, pool_smt_active()), &set);
+    pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
+}
+
+// ---- kernel layer ----------------------------------------------------------
+
+// xout[lo..hi) = W[lo..hi) . x, with W row-major (d,n). Naive placeholder:
+// this is the function the SIMD and quantised kernels replace.
+void matmul_kernel(float* xout, const float* x, const float* w,
+                   int n, int lo, int hi) {
+    for (int i = lo; i < hi; i++) {
+        const float* row = w + (long) i * n;
         float val = 0.0f;
         for (int j = 0; j < n; j++) {
-            val += w[i * n + j] * x[j];
+            val += row[j] * x[j];
         }
         xout[i] = val;
     }
 }
+
+static void attn_kernel(const Task* t, int lo, int hi) {
+    int hs = t->at_head_size, kvd = t->at_kv_dim, kvm = t->at_kv_mul;
+    int loff = t->at_loff, pos = t->at_pos, sl = t->at_seq_len;
+    for (int h = lo; h < hi; h++) {
+        float* q = t->at_q + h * hs;
+        float* att = t->at_att + h * sl;
+        for (int s = 0; s <= pos; s++) {
+            const float* k = t->at_kc + loff + s * kvd + (h / kvm) * hs;
+            float score = 0.0f;
+            for (int i = 0; i < hs; i++) {
+                score += q[i] * k[i];
+            }
+            att[s] = score / sqrtf(hs);
+        }
+        softmax(att, pos + 1);
+        float* xb = t->at_xb + h * hs;
+        memset(xb, 0, hs * sizeof(float));
+        for (int s = 0; s <= pos; s++) {
+            const float* v = t->at_vc + loff + s * kvd + (h / kvm) * hs;
+            float a = att[s];
+            for (int i = 0; i < hs; i++) {
+                xb[i] += a * v[i];
+            }
+        }
+    }
+}
+
+// ---- scheduling layer ------------------------------------------------------
+
+static void pool_chunk(const Task* t, int id, int n) {
+    if (t->kind == TASK_MATMUL) {
+        int d = t->mm_d;
+        int lo = (int)((long) d * id / n), hi = (int)((long) d * (id + 1) / n);
+        matmul_kernel(t->mm_xout, t->mm_x, t->mm_w, t->mm_n, lo, hi);
+    } else {
+        int H = t->at_heads;
+        int lo = (int)((long) H * id / n), hi = (int)((long) H * (id + 1) / n);
+        attn_kernel(t, lo, hi);
+    }
+}
+
+static void* pool_worker(void* arg) {
+    int id = *(int*) arg;
+    pool_bind(id);
+    unsigned seen = 0;
+    for (;;) {
+        unsigned g;
+        for (int w = 0;; w++) {
+            g = atomic_load_explicit(&pool.gen, memory_order_acquire);
+            if (g != seen) break;
+            if (atomic_load_explicit(&pool.stop, memory_order_relaxed)) return NULL;
+            if (w < pool.spins) { POOL_PAUSE(); continue; }
+            if (w < pool.spins + 64) { sched_yield(); continue; }
+            atomic_fetch_add_explicit(&pool.sleepers, 1, memory_order_seq_cst);
+            if (atomic_load_explicit(&pool.gen, memory_order_acquire) == seen) {
+                futex_op(&pool.gen, FUTEX_WAIT_PRIVATE, seen);
+            }
+            atomic_fetch_sub_explicit(&pool.sleepers, 1, memory_order_seq_cst);
+        }
+        seen = g;
+        pool_chunk(&pool.task, id, pool.nthreads);
+        atomic_fetch_add_explicit(&pool.done, 1, memory_order_release);
+    }
+}
+
+static void pool_init(void) {
+    int n = 0;
+    const char* e = getenv("POOL_THREADS");
+    if (e) n = atoi(e);
+    if (n <= 0) {
+        int ncpu = (int) sysconf(_SC_NPROCESSORS_ONLN);
+        n = pool_smt_active() ? ncpu / 2 : ncpu;
+    }
+    if (n < 1) n = 1;
+    if (n > POOL_MAX) n = POOL_MAX;
+    pool.nthreads = n;
+    atomic_store(&pool.gen, 0);
+    atomic_store(&pool.done, 0);
+    atomic_store(&pool.sleepers, 0);
+    atomic_store(&pool.stop, 0);
+    const char* sp = getenv("POOL_SPINS");
+    pool.spins = sp ? atoi(sp) : 0;
+    if (pool.spins < 0) pool.spins = 0;
+    pool_bind(0);
+    for (int i = 1; i < n; i++) {
+        pool.wid[i] = i;
+        pthread_create(&pool.tid[i], NULL, pool_worker, &pool.wid[i]);
+    }
+    pool.inited = 1;
+}
+
+static void pool_dispatch(void) {
+    if (!pool.inited) pool_init();
+    int n = pool.nthreads;
+    if (n == 1) { pool_chunk(&pool.task, 0, 1); return; }
+    atomic_store_explicit(&pool.done, 0, memory_order_relaxed);
+    atomic_fetch_add_explicit(&pool.gen, 1, memory_order_release);
+    if (atomic_load_explicit(&pool.sleepers, memory_order_seq_cst) > 0) {
+        futex_op(&pool.gen, FUTEX_WAKE_PRIVATE, INT_MAX);
+    }
+    pool_chunk(&pool.task, 0, n);                       // caller takes chunk 0
+    for (int w = 0; atomic_load_explicit(&pool.done, memory_order_acquire) != n - 1; w++) {
+        if (w < pool.spins) POOL_PAUSE(); else sched_yield();
+    }
+}
+
+void matmul(float* xout, float* x, float* w, int n, int d) {
+    pool.task.kind = TASK_MATMUL;
+    pool.task.mm_xout = xout;
+    pool.task.mm_x = x;
+    pool.task.mm_w = w;
+    pool.task.mm_n = n;
+    pool.task.mm_d = d;
+    pool_dispatch();
+}
+
 
 float* forward(Transformer* transformer, int token, int pos) {
 
@@ -278,45 +479,21 @@ float* forward(Transformer* transformer, int token, int pos) {
             }
         }
 
-        // multihead attention. iterate over all heads
-        int h;
-        #pragma omp parallel for private(h)
-        for (h = 0; h < p->n_heads; h++) {
-            // get the query vector for this head
-            float* q = s->q + h * head_size;
-            // attention scores for this head
-            float* att = s->att + h * p->seq_len;
-            // iterate over all timesteps, including the current one
-            for (int t = 0; t <= pos; t++) {
-                // get the key vector for this head and at this timestep
-                float* k = s->key_cache + loff + t * kv_dim + (h / kv_mul) * head_size;
-                // calculate the attention score as the dot product of q and k
-                float score = 0.0f;
-                for (int i = 0; i < head_size; i++) {
-                    score += q[i] * k[i];
-                }
-                score /= sqrtf(head_size);
-                // save the score to the attention buffer
-                att[t] = score;
-            }
-
-            // softmax the scores to get attention weights, from 0..pos inclusively
-            softmax(att, pos + 1);
-
-            // weighted sum of the values, store back into xb
-            float* xb = s->xb + h * head_size;
-            memset(xb, 0, head_size * sizeof(float));
-            for (int t = 0; t <= pos; t++) {
-                // get the value vector for this head and at this timestep
-                float* v = s->value_cache + loff + t * kv_dim + (h / kv_mul) * head_size;
-                // get the attention weight for this timestep
-                float a = att[t];
-                // accumulate the weighted value into xb
-                for (int i = 0; i < head_size; i++) {
-                    xb[i] += a * v[i];
-                }
-            }
-        }
+        // multihead attention, over all heads, on the thread pool
+        pool.task.kind = TASK_ATTN;
+        pool.task.at_q = s->q;
+        pool.task.at_att = s->att;
+        pool.task.at_xb = s->xb;
+        pool.task.at_kc = s->key_cache;
+        pool.task.at_vc = s->value_cache;
+        pool.task.at_head_size = head_size;
+        pool.task.at_seq_len = p->seq_len;
+        pool.task.at_kv_dim = kv_dim;
+        pool.task.at_kv_mul = kv_mul;
+        pool.task.at_loff = loff;
+        pool.task.at_pos = pos;
+        pool.task.at_heads = p->n_heads;
+        pool_dispatch();
 
         // final matmul to get the output of the attention
         matmul(s->xb2, s->xb, w->wo + l*dim*dim, dim, dim);
