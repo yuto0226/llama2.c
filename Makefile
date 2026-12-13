@@ -57,6 +57,18 @@ runompgnu:
 	$(CC) -Ofast -fopenmp -std=gnu11 run.c  -lm  -o run -pthread
 	$(CC) -Ofast -fopenmp -std=gnu11 runq.c  -lm  -o runq
 
+# FP32 CUDA backend. Override CUDA_ARCH when cross-compiling.
+NVCC ?= nvcc
+CUDA_ARCH ?= native
+.PHONY: cuda
+cuda: run_cuda
+
+run_cuda_host.o: run.c run_cuda.h
+	$(CC) -O3 -DUSE_CUDA -c run.c -o $@
+
+run_cuda: run_cuda.cu run_cuda.h run_cuda_host.o
+	$(NVCC) -O3 -std=c++17 -arch=$(CUDA_ARCH) run_cuda.cu run_cuda_host.o -lm -o $@
+
 # run all tests
 .PHONY: test
 test:
@@ -78,4 +90,4 @@ testcc:
 .PHONY: clean
 clean:
 	rm -f run
-	rm -f runq
+	rm -f runq run_cuda run_cuda_host.o

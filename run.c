@@ -111,6 +111,13 @@ typedef struct {
     Weight* wcls;
 } TransformerWeights;
 
+#ifdef USE_CUDA
+#if defined(WEIGHT_FP16) || defined(QUANT_WEIGHTS) || defined(KV_FP16)
+#error "The CUDA backend requires FP32 weights and KV cache"
+#endif
+#include "run_cuda.h"
+#endif
+
 // Build with -DKV_FP16 to reduce cache storage, keeping computation in FP32
 #ifdef KV_FP16
 #ifndef __FLT16_MANT_DIG__
@@ -139,6 +146,11 @@ typedef struct {
     // [batch][layer][kv_head][position][head_size]
     KeyCache* key_cache;
     ValueCache* value_cache;
+#ifdef USE_CUDA
+    int capacity;
+    int *tokens; // device input IDs
+    float *host_logits; // output for the existing CPU sampler
+#endif
 } RunState;
 
 typedef struct {
@@ -146,31 +158,51 @@ typedef struct {
     TransformerWeights weights; // the weights of the model
     RunState state; // buffers for the "wave" of activations in the forward pass
     // Checkpoint storage
-    int fd; // -1 when the weights live on the heap
-    Weight* data; // mapped checkpoint or packed weights
+    int fd; // -1 when the weights are not mapped
+    Weight* data; // mapped checkpoint, packed weights or device weights
     ssize_t file_size; // size of the checkpoint file in bytes
 } Transformer;
 
 int g_batch = 1;   // set from -b before build_transformer
 
+#ifdef USE_CUDA
+#define state_alloc gpu_alloc
+#define state_free gpu_free
+#else
+#define state_alloc calloc
+#define state_free free
+#endif
+
 void malloc_run_state(RunState* s, Config* p) {
     // Activations are batch-major: [B][dim]. The matmul kernel wants each
     // sequence's vector contiguous, and so do attention and the elementwise
     // ops, so no transpose is needed anywhere
-    int kv_dim = (p->dim * p->n_kv_heads) / p->n_heads;
+    int kv_dim = (p->dim / p->n_heads) * p->n_kv_heads;
     long B = g_batch;
-    s->x   = calloc(B * p->dim, sizeof(float));
-    s->xb  = calloc(B * p->dim, sizeof(float));
-    s->xb2 = calloc(B * p->dim, sizeof(float));
-    s->hb  = calloc(B * p->hidden_dim, sizeof(float));
-    s->hb2 = calloc(B * p->hidden_dim, sizeof(float));
-    s->q   = calloc(B * p->dim, sizeof(float));
-    s->kb  = calloc(B * kv_dim, sizeof(float));
-    s->vb  = calloc(B * kv_dim, sizeof(float));
-    s->key_cache   = calloc(B * p->n_layers * p->seq_len * kv_dim, sizeof(*s->key_cache));
-    s->value_cache = calloc(B * p->n_layers * p->seq_len * kv_dim, sizeof(*s->value_cache));
-    s->att    = calloc(B * p->n_heads * p->seq_len, sizeof(float));
-    s->logits = calloc(B * p->vocab_size, sizeof(float));
+#ifdef USE_CUDA
+    // Grid y identifies a sequence or a (sequence, query head) pair
+    if (B < 1 || B > 65535 / p->n_heads ||
+        (size_t)B * p->n_layers > SIZE_MAX / sizeof(float) / p->seq_len / kv_dim) {
+        fprintf(stderr, "Unsupported CUDA batch or cache size\n");
+        exit(EXIT_FAILURE);
+    }
+    s->capacity = g_batch;
+    s->tokens = gpu_alloc(B, sizeof(int));
+    s->host_logits = malloc((size_t)B * p->vocab_size * sizeof(float));
+    if (!s->host_logits) { fprintf(stderr, "Host logits allocation failed\n"); exit(EXIT_FAILURE); }
+#endif
+    s->x   = state_alloc(B * p->dim, sizeof(float));
+    s->xb  = state_alloc(B * p->dim, sizeof(float));
+    s->xb2 = state_alloc(B * p->dim, sizeof(float));
+    s->hb  = state_alloc(B * p->hidden_dim, sizeof(float));
+    s->hb2 = state_alloc(B * p->hidden_dim, sizeof(float));
+    s->q   = state_alloc(B * p->dim, sizeof(float));
+    s->kb  = state_alloc(B * kv_dim, sizeof(float));
+    s->vb  = state_alloc(B * kv_dim, sizeof(float));
+    s->key_cache   = state_alloc(B * p->n_layers * p->seq_len * kv_dim, sizeof(*s->key_cache));
+    s->value_cache = state_alloc(B * p->n_layers * p->seq_len * kv_dim, sizeof(*s->value_cache));
+    s->att    = state_alloc(B * p->n_heads * p->seq_len, sizeof(float));
+    s->logits = state_alloc(B * p->vocab_size, sizeof(float));
     if (!s->x || !s->xb || !s->xb2 || !s->hb || !s->hb2 || !s->q || !s->kb || !s->vb
      || !s->key_cache || !s->value_cache || !s->att || !s->logits) {
         fprintf(stderr, "malloc failed!\n");
@@ -179,17 +211,26 @@ void malloc_run_state(RunState* s, Config* p) {
 }
 
 void free_run_state(RunState* s) {
-    free(s->x);
-    free(s->xb);
-    free(s->xb2);
-    free(s->hb);
-    free(s->hb2);
-    free(s->q);
-    free(s->att);
-    free(s->logits);
-    free(s->key_cache);
-    free(s->value_cache);
+    state_free(s->x);
+    state_free(s->xb);
+    state_free(s->xb2);
+    state_free(s->hb);
+    state_free(s->hb2);
+    state_free(s->q);
+    state_free(s->kb);
+    state_free(s->vb);
+    state_free(s->att);
+    state_free(s->logits);
+    state_free(s->key_cache);
+    state_free(s->value_cache);
+#ifdef USE_CUDA
+    gpu_free(s->tokens);
+    free(s->host_logits);
+#endif
 }
+
+#undef state_alloc
+#undef state_free
 
 #ifndef QUANT_WEIGHTS
 void memory_map_weights(TransformerWeights *w, Config* p, Weight* ptr, int shared_weights) {
@@ -224,7 +265,7 @@ void memory_map_weights(TransformerWeights *w, Config* p, Weight* ptr, int share
 }
 #endif
 
-#if defined(WEIGHT_FP16) || defined(QUANT_WEIGHTS)
+#if defined(WEIGHT_FP16) || defined(QUANT_WEIGHTS) || defined(USE_CUDA)
 static size_t check_payload(FILE *file, const Config *p, ssize_t bytes, int shared) {
     if (bytes <= (ssize_t) sizeof(Config) || (bytes - sizeof(Config)) % sizeof(float) ||
         p->dim <= 0 || p->hidden_dim <= 0 || p->n_layers <= 0 || p->vocab_size <= 0 ||
@@ -392,6 +433,17 @@ void read_checkpoint(char* checkpoint, Config* config, TransformerWeights* weigh
     *data = read_fp16_weights(file, count);
     fclose(file);
     memory_map_weights(weights, config, *data, shared_weights);
+#elif defined(USE_CUDA)
+    size_t count = check_payload(file, config, *file_size, shared_weights);
+    void *mapped = mmap(NULL, *file_size, PROT_READ, MAP_PRIVATE, fileno(file), 0);
+    if (mapped == MAP_FAILED) { perror("mmap"); exit(EXIT_FAILURE); }
+    fclose(file);
+    *fd = -1;
+    *data = gpu_alloc(count, sizeof(float));
+    gpu_upload(*data, (const char*)mapped + sizeof(Config), count * sizeof(float));
+    munmap(mapped, *file_size);
+    // Bind the original offsets directly to the resident device copy
+    memory_map_weights(weights, config, *data, shared_weights);
 #else
     fclose(file);
     // memory map the Transformer weights into the data pointer
@@ -422,7 +474,9 @@ void free_transformer(Transformer* t) {
     quant_buffer = NULL;
     quant_bytes = 0;
 #endif
-#if defined(WEIGHT_FP16) || defined(QUANT_WEIGHTS)
+#ifdef USE_CUDA
+    gpu_free(t->data);
+#elif defined(WEIGHT_FP16) || defined(QUANT_WEIGHTS)
     free(t->data);
 #else
     // close the memory mapping
@@ -471,6 +525,53 @@ void softmax(float* x, int size) {
     }
 }
 
+#ifdef USE_CUDA
+float* forward_batch(Transformer *transformer, int *tokens, int pos, int B) {
+    Config *p = &transformer->config;
+    TransformerWeights *w = &transformer->weights;
+    RunState *s = &transformer->state;
+    int dim = p->dim, hidden = p->hidden_dim, hs = dim / p->n_heads;
+    int kv = hs * p->n_kv_heads;
+    size_t layer_size = (size_t)p->seq_len * kv;
+    size_t stride = layer_size * p->n_layers;
+    if (pos < 0 || pos >= p->seq_len || B < 1 || B > s->capacity) {
+        fprintf(stderr, "Invalid CUDA position or batch size\n");
+        exit(EXIT_FAILURE);
+    }
+    for (int b = 0; b < B; b++) {
+        if (tokens[b] < 0 || tokens[b] >= p->vocab_size) {
+            fprintf(stderr, "Invalid token ID\n");
+            exit(EXIT_FAILURE);
+        }
+    }
+    gpu_upload(s->tokens, tokens, (size_t)B * sizeof(int));
+    gpu_embed(s->x, w->token_embedding_table, s->tokens, dim, B);
+    for (size_t l = 0; l < (size_t)p->n_layers; l++) {
+        float *keys = s->key_cache + l * layer_size;
+        float *values = s->value_cache + l * layer_size;
+        gpu_rmsnorm(s->xb, s->x, w->rms_att_weight + l * dim, dim, B);
+        gpu_matmul(s->q, s->xb, w->wq + l * dim * dim, dim, dim, B);
+        gpu_matmul(s->kb, s->xb, w->wk + l * kv * dim, dim, kv, B);
+        gpu_matmul(s->vb, s->xb, w->wv + l * kv * dim, dim, kv, B);
+        gpu_rope_cache(s->q, s->kb, s->vb, keys, values, dim, kv, hs, p->seq_len, stride, pos, B);
+        gpu_attention(s->xb, s->att, s->q, keys, values, p->n_heads, p->n_kv_heads,
+                      hs, p->seq_len, stride, pos, B);
+        gpu_matmul(s->xb2, s->xb, w->wo + l * dim * dim, dim, dim, B);
+        gpu_add(s->x, s->xb2, dim, B);
+
+        gpu_rmsnorm(s->xb, s->x, w->rms_ffn_weight + l * dim, dim, B);
+        gpu_matmul(s->hb, s->xb, w->w1 + l * hidden * dim, dim, hidden, B);
+        gpu_matmul(s->hb2, s->xb, w->w3 + l * hidden * dim, dim, hidden, B);
+        gpu_swiglu(s->hb, s->hb2, hidden, B);
+        gpu_matmul(s->xb, s->hb, w->w2 + l * dim * hidden, hidden, dim, B);
+        gpu_add(s->x, s->xb, dim, B);
+    }
+    gpu_rmsnorm(s->x, s->x, w->rms_final_weight, dim, B);
+    gpu_matmul(s->logits, s->x, w->wcls, dim, p->vocab_size, B);
+    gpu_download(s->host_logits, s->logits, (size_t)B * p->vocab_size * sizeof(float));
+    return s->host_logits;
+}
+#else
 // Persistent thread pool, replacing OpenMP's fork/join
 //
 // Waiting is yield-then-block with no spinning by default: the parallel
@@ -1317,6 +1418,8 @@ float* forward_batch(Transformer* transformer, int* tokens, int pos, int B) {
     matmul(s->logits, s->x, w->wcls, dim, p->vocab_size, B);
     return s->logits;
 }
+
+#endif // USE_CUDA
 
 // single-sequence path, kept so chat() and the tests still work
 float* forward(Transformer* transformer, int token, int pos) {

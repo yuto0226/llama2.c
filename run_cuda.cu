@@ -1,0 +1,228 @@
+// FP32 CUDA baseline. The C driver owns the model, tokenizer and sampler.
+// All kernels use the default stream. Only the final logits travel back to the host.
+#include <cuda_runtime.h>
+#include <math_constants.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include "run_cuda.h"
+
+static void check(cudaError_t rc, const char *op, int line) {
+    if (rc == cudaSuccess) return;
+    fprintf(stderr, "CUDA error at run_cuda.cu:%d (%s): %s\n", line, op, cudaGetErrorString(rc));
+    exit(EXIT_FAILURE);
+}
+#define CUDA(call) check((call), #call, __LINE__)
+
+void *gpu_alloc(size_t count, size_t element_size) {
+    if (!element_size || count > SIZE_MAX / element_size) {
+        fprintf(stderr, "GPU buffer too large\n");
+        exit(EXIT_FAILURE);
+    }
+    void *ptr;
+    CUDA(cudaMalloc(&ptr, count * element_size));
+    return ptr;
+}
+
+void gpu_free(void *ptr) {
+    CUDA(cudaFree(ptr));
+}
+
+void gpu_upload(void *device, const void *host, size_t bytes) {
+    CUDA(cudaMemcpy(device, host, bytes, cudaMemcpyHostToDevice));
+}
+
+void gpu_download(void *host, const void *device, size_t bytes) {
+    CUDA(cudaMemcpy(host, device, bytes, cudaMemcpyDeviceToHost));
+}
+
+namespace {
+constexpr int threads = 128;
+constexpr int lanes = 32;
+constexpr int warps = threads / lanes;
+
+int blocks(int n, int width = threads) {
+    return 1 + (n - 1) / width;
+}
+
+__device__ float warp_sum(float x) {
+    for (int step = lanes / 2; step > 0; step /= 2)
+        x += __shfl_down_sync(0xffffffffu, x, step);
+    return x;
+}
+
+// All threads must enter this reduction, including lanes beyond the last element.
+template<bool maximum>
+__device__ float reduce(float x) {
+    __shared__ float partial[threads];
+    int t = threadIdx.x;
+    partial[t] = x;
+    __syncthreads();
+    for (int step = threads / 2; step > 0; step /= 2) {
+        if (t < step) {
+            float a = partial[t], b = partial[t + step];
+            partial[t] = maximum ? fmaxf(a, b) : a + b;
+        }
+        __syncthreads();
+    }
+    return partial[0];
+}
+
+__global__ void embed(float *x, const float *table, const int *ids, int dim) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < dim) x[(size_t)blockIdx.y * dim + i] = table[(size_t)ids[blockIdx.y] * dim + i];
+}
+
+__global__ void rmsnorm(float *out, const float *x, const float *weight, int dim) {
+    size_t base = (size_t)blockIdx.x * dim;
+    float sum = 0.0f;
+    for (int j = threadIdx.x; j < dim; j += threads) {
+        float v = x[base + j];
+        sum += v * v;
+    }
+    float scale = rsqrtf(reduce<false>(sum) / dim + 1e-5f);
+    for (int j = threadIdx.x; j < dim; j += threads)
+        out[base + j] = weight[j] * (x[base + j] * scale);
+}
+
+// One warp computes one output for one sequence. No weight reuse across sequences yet.
+__global__ void matvec(float *out, const float *x, const float *w, int n, int rows) {
+    int row = blockIdx.x * warps + threadIdx.x / lanes;
+    if (row >= rows) return;
+    int lane = threadIdx.x % lanes;
+    const float *a = x + (size_t)blockIdx.y * n;
+    const float *b = w + (size_t)row * n;
+    float sum = 0.0f;
+    for (int j = lane; j < n; j += lanes) sum += a[j] * b[j];
+    sum = warp_sum(sum);
+    if (lane == 0) out[(size_t)blockIdx.y * rows + row] = sum;
+}
+
+__global__ void rope_cache(float *q, const float *k, const float *v, float *keys, float *values,
+                           int dim, int kv_dim, int hs, int seq, size_t stride, int pos) {
+    int i = 2 * (blockIdx.x * blockDim.x + threadIdx.x);
+    if (i >= dim) return;
+    size_t batch = blockIdx.y;
+    float angle = pos / powf(10000.0f, (i % hs) / (float)hs);
+    float sn, cs;
+    sincosf(angle, &sn, &cs);
+    float *pair = q + batch * dim + i;
+    float a = pair[0], b = pair[1];
+    pair[0] = a * cs - b * sn;
+    pair[1] = a * sn + b * cs;
+    if (i < kv_dim) {
+        // The base points at this layer in sequence zero
+        size_t dst = batch * stride + ((size_t)(i / hs) * seq + pos) * hs + i % hs;
+        size_t src = batch * kv_dim + i;
+        a = k[src];
+        b = k[src + 1];
+        keys[dst] = a * cs - b * sn;
+        keys[dst + 1] = a * sn + b * cs;
+        values[dst] = v[src];
+        values[dst + 1] = v[src + 1];
+    }
+}
+
+// Each query head reads the history of its own KV group
+__global__ void scores_kernel(float *scores, const float *q, const float *keys, int heads,
+                              int group, int hs, int seq, size_t stride, int len) {
+    int pos = blockIdx.x * warps + threadIdx.x / lanes;
+    if (pos >= len) return;
+    size_t bh = blockIdx.y;
+    size_t off = (bh / heads) * stride + ((bh % heads) / group * seq + pos) * hs;
+    int lane = threadIdx.x % lanes;
+    float sum = 0.0f;
+    for (int j = lane; j < hs; j += lanes)
+        sum += q[bh * hs + j] * keys[off + j];
+    sum = warp_sum(sum);
+    if (lane == 0) scores[bh * seq + pos] = sum * rsqrtf((float)hs);
+}
+
+__global__ void softmax_kernel(float *scores, int seq, int len) {
+    float *row = scores + (size_t)blockIdx.x * seq;
+    float peak = -CUDART_INF_F;
+    for (int i = threadIdx.x; i < len; i += threads) peak = fmaxf(peak, row[i]);
+    peak = reduce<true>(peak);
+    float sum = 0.0f;
+    for (int i = threadIdx.x; i < len; i += threads) {
+        float e = expf(row[i] - peak);
+        row[i] = e;
+        sum += e;
+    }
+    sum = reduce<false>(sum);
+    for (int i = threadIdx.x; i < len; i += threads) row[i] /= sum;
+}
+
+__global__ void weighted_sum(float *out, const float *scores, const float *values, int heads,
+                             int group, int hs, int seq, size_t stride, int len) {
+    int j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= hs) return;
+    size_t bh = blockIdx.y;
+    size_t off = (bh / heads) * stride + (bh % heads) / group * seq * hs;
+    float sum = 0.0f;
+    for (int t = 0; t < len; t++)
+        sum += scores[bh * seq + t] * values[off + (size_t)t * hs + j];
+    out[bh * hs + j] = sum;
+}
+
+__global__ void add(float *x, const float *residual, int n) {
+    int j = blockIdx.x * blockDim.x + threadIdx.x;
+    size_t i = (size_t)blockIdx.y * n + j;
+    if (j < n) x[i] += residual[i];
+}
+
+__global__ void swiglu(float *gate, const float *up, int n) {
+    int j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= n) return;
+    size_t i = (size_t)blockIdx.y * n + j;
+    float v = gate[i];
+    gate[i] = (v / (1.0f + expf(-v))) * up[i];
+}
+} // namespace
+
+void gpu_embed(float *x, const float *table, const int *tokens, int dim, int batch) {
+    embed<<<dim3(blocks(dim), batch), threads>>>(x, table, tokens, dim);
+    CUDA(cudaGetLastError());
+}
+
+void gpu_rmsnorm(float *out, const float *x, const float *weights, int dim, int batch) {
+    rmsnorm<<<batch, threads>>>(out, x, weights, dim);
+    CUDA(cudaGetLastError());
+}
+
+void gpu_matmul(float *out, const float *x, const float *weights, int n, int rows, int batch) {
+    matvec<<<dim3(blocks(rows, warps), batch), threads>>>(out, x, weights, n, rows);
+    CUDA(cudaGetLastError());
+}
+
+void gpu_rope_cache(float *q, const float *k, const float *v, float *keys, float *values,
+                    int dim, int kv_dim, int head_size, int seq_len, size_t cache_stride,
+                    int pos, int batch) {
+    rope_cache<<<dim3(blocks(dim / 2), batch), threads>>>(
+        q, k, v, keys, values, dim, kv_dim, head_size, seq_len, cache_stride, pos);
+    CUDA(cudaGetLastError());
+}
+
+void gpu_attention(float *out, float *scores, const float *q, const float *keys, const float *values,
+                   int heads, int kv_heads, int head_size, int seq_len, size_t cache_stride,
+                   int pos, int batch) {
+    int count = batch * heads, group = heads / kv_heads, len = pos + 1;
+    scores_kernel<<<dim3(blocks(len, warps), count), threads>>>(
+        scores, q, keys, heads, group, head_size, seq_len, cache_stride, len);
+    CUDA(cudaGetLastError());
+    softmax_kernel<<<count, threads>>>(scores, seq_len, len);
+    CUDA(cudaGetLastError());
+    weighted_sum<<<dim3(blocks(head_size), count), threads>>>(
+        out, scores, values, heads, group, head_size, seq_len, cache_stride, len);
+    CUDA(cudaGetLastError());
+}
+
+void gpu_add(float *x, const float *residual, int dim, int batch) {
+    add<<<dim3(blocks(dim), batch), threads>>>(x, residual, dim);
+    CUDA(cudaGetLastError());
+}
+
+void gpu_swiglu(float *gate, const float *up, int dim, int batch) {
+    swiglu<<<dim3(blocks(dim), batch), threads>>>(gate, up, dim);
+    CUDA(cudaGetLastError());
+}
