@@ -510,22 +510,27 @@ float* forward_batch(Transformer* transformer, int* tokens, int pos, int B) {
                    s->vb + (long) b * kv_dim, kv_dim * sizeof(float));
         }
 
-        // RoPE on q, and on the k just written into the cache
+        // RoPE on q, and on the k just written into the cache. The angle
+        // depends only on pos and i % head_size, so there are head_size/2 of them.
+        int nang = head_size / 2;
+        float fcr[nang], fci[nang];
+        for (int a = 0; a < nang; a++) {
+            float freq = 1.0f / powf(10000.0f, (2 * a) / (float) head_size);
+            float val = pos * freq;
+            fcr[a] = cosf(val);
+            fci[a] = sinf(val);
+        }
         for (int b = 0; b < B; b++) {
             float* qb = s->q + (long) b * dim;
             float* kc = s->key_cache + (long) b * kv_seq + loff + (long) pos * kv_dim;
             for (int i = 0; i < dim; i += 2) {
-                int head_dim = i % head_size;
-                float freq = 1.0f / powf(10000.0f, head_dim / (float) head_size);
-                float val = pos * freq;
-                float fcr = cosf(val), fci = sinf(val);
+                int a = (i % head_size) / 2;
                 int rotn = i < kv_dim ? 2 : 1;
                 for (int v = 0; v < rotn; v++) {
                     float* vec = v == 0 ? qb : kc;
-                    int idx = v == 0 ? i : i;
-                    float v0 = vec[idx], v1 = vec[idx + 1];
-                    vec[idx]     = v0 * fcr - v1 * fci;
-                    vec[idx + 1] = v0 * fci + v1 * fcr;
+                    float v0 = vec[i], v1 = vec[i + 1];
+                    vec[i]     = v0 * fcr[a] - v1 * fci[a];
+                    vec[i + 1] = v0 * fci[a] + v1 * fcr[a];
                 }
             }
         }
