@@ -336,6 +336,9 @@ static inline void dot_batch(float *out, const float *x, const float *row,
 // leave registers, so there is no horizontal reduction
 static void matmul_kernel_feat(float* xout, const float* x, const float* w,
                                int n, int d, int lo, int hi) {
+    // xout is [B][d], so the sixteen results of one row are d apart
+    const __m512i off = _mm512_mullo_epi32(_mm512_set1_epi32(d),
+        _mm512_setr_epi32(0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15));
     int i = lo;
     for (; i + 8 <= hi; i += 8) {
         __m512 a[8];
@@ -346,14 +349,14 @@ static void matmul_kernel_feat(float* xout, const float* x, const float* w,
             for (int u = 0; u < 8; u++)
                 a[u] = _mm512_fmadd_ps(_mm512_set1_ps(r[j + (long) u * n]), xv, a[u]);
         }
-        for (int u = 0; u < 8; u++) _mm512_storeu_ps(xout + (long)(i + u) * 16, a[u]);
+        for (int u = 0; u < 8; u++) _mm512_i32scatter_ps(xout + i + u, off, a[u], 4);
     }
     for (; i < hi; i++) {                       // tail rows, one at a time
         __m512 acc = _mm512_setzero_ps();
         const float* r = w + (long) i * n;
         for (int j = 0; j < n; j++)
             acc = _mm512_fmadd_ps(_mm512_set1_ps(r[j]), _mm512_loadu_ps(x + (long) j * 16), acc);
-        _mm512_storeu_ps(xout + (long) i * 16, acc);
+        _mm512_i32scatter_ps(xout + i, off, acc, 4);
     }
 }
 #endif
@@ -501,8 +504,8 @@ static void pool_dispatch(void) {
 
 #ifdef __AVX512F__
 // Scratch for the feature-major path, grown on demand and shared by the pool
-static float *g_xf, *g_of;
-static long g_xf_n, g_of_n;
+static float *g_xf;
+static long g_xf_n;
 static void fit(float** buf, long* have, long want) {
     if (*have >= want) return;
     free(*buf);
@@ -519,15 +522,12 @@ void matmul(float* xout, float* x, float* w, int n, int d, int B) {
 #ifdef __AVX512F__
     if (B == 16) {
         fit(&g_xf, &g_xf_n, (long) n * 16);
-        fit(&g_of, &g_of_n, (long) d * 16);
         for (int j = 0; j < n; j++)
             for (int b = 0; b < 16; b++) g_xf[(long) j * 16 + b] = x[(long) b * n + j];
         pool.task.mm_feat = 1;
-        pool.task.mm_xout = g_of; pool.task.mm_x = g_xf; pool.task.mm_w = w;
+        pool.task.mm_xout = xout; pool.task.mm_x = g_xf; pool.task.mm_w = w;
         pool.task.mm_n = n; pool.task.mm_d = d;
         pool_dispatch();
-        for (int i = 0; i < d; i++)
-            for (int b = 0; b < 16; b++) xout[(long) b * d + i] = g_of[(long) i * 16 + b];
         return;
     }
 #endif
