@@ -317,6 +317,16 @@ static void pool_bind(int id) {
 // pass are independent of B.
 void matmul_kernel(float* xout, const float* x, const float* w,
                    int n, int d, int B, int lo, int hi) {
+    // Specialize the common single-sequence shape, leaving SIMD selection to GCC.
+    if (B == 1) {
+        for (int i = lo; i < hi; ++i) {
+            const float *row = w + (long)i * n;
+            float sum = 0.0f;
+            for (int j = 0; j < n; ++j) sum += row[j] * x[j];
+            xout[i] = sum;
+        }
+        return;
+    }
     for (int i = lo; i < hi; i++) {
         const float* row = w + (long) i * n;
         for (int b = 0; b < B; b++) {
