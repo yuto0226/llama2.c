@@ -248,14 +248,23 @@ void softmax(float* x, int size) {
 
 #define FEAT_GMAX 2                         // widest batch the zmm path takes, B = 16 * FEAT_GMAX
 
+// A projection has its own output stride, including when kv_dim differs from dim
+typedef struct {
+    float *out;
+    const float *w;
+    int d;
+} Projection;
+
 typedef enum { TASK_MATMUL = 1, TASK_ATTN } TaskKind;
 
 typedef struct {
     TaskKind kind;
     int batch;                                  // B, shared by both kinds
     // TASK_MATMUL: W(d,n) @ X(B,n) -> XOUT(B,d)
-    float *mm_xout; const float *mm_x, *mm_w; int mm_n, mm_d;
-    int mm_feat;                                // x is [n][B], write xout as [d][B]
+    const float *mm_x;
+    const Projection *mm_proj;
+    int mm_n, mm_count;
+    int mm_feat;                                // x is [n][B], output stays [B][d]
     // TASK_ATTN: B * heads independent (sequence, head) pairs
     float *at_q, *at_att, *at_xb;
     const float *at_kc, *at_vc;
@@ -481,15 +490,19 @@ static void attn_kernel(const Task* t, int lo, int hi) {
 
 static void pool_chunk(const Task* t, int id, int n) {
     if (t->kind == TASK_MATMUL) {
-        int d = t->mm_d;
-        int lo = (int) ((long) d * id / n), hi = (int) ((long) d * (id + 1) / n);
+        // No projection reads another's output, so one barrier suffices
+        for (int k = 0; k < t->mm_count; k++) {
+            const Projection *p = &t->mm_proj[k];
+            int d = p->d;
+            int lo = (int) ((long) d * id / n), hi = (int) ((long) d * (id + 1) / n);
 #ifdef __AVX512F__
-        if (t->mm_feat) {
-            matmul_kernel_feat(t->mm_xout, t->mm_x, t->mm_w, t->mm_n, d, t->batch, lo, hi);
-            return;
-        }
+            if (t->mm_feat) {
+                matmul_kernel_feat(p->out, t->mm_x, p->w, t->mm_n, d, t->batch, lo, hi);
+                continue;
+            }
 #endif
-        matmul_kernel(t->mm_xout, t->mm_x, t->mm_w, t->mm_n, d, t->batch, lo, hi);
+            matmul_kernel(p->out, t->mm_x, p->w, t->mm_n, d, t->batch, lo, hi);
+        }
     } else {
         int total = t->batch * t->at_heads;
         int lo = (int) ((long) total * id / n), hi = (int) ((long) total * (id + 1) / n);
@@ -573,9 +586,11 @@ static void fit(float** buf, long* have, long want) {
 }
 #endif
 
-void matmul(float* xout, float* x, float* w, int n, int d, int B) {
+// All projections in this call read the same immutable input
+static void matmul_group(const float *x, int n, int B, const Projection *proj, int count) {
     pool.task.kind = TASK_MATMUL;
     pool.task.batch = B;
+    pool.task.mm_n = n;
     pool.task.mm_feat = 0;
 #ifdef __AVX512F__
     if (B == 16 || B == 32) {
@@ -583,15 +598,19 @@ void matmul(float* xout, float* x, float* w, int n, int d, int B) {
         for (int j = 0; j < n; j++)
             for (int b = 0; b < B; b++) g_xf[(long) j * B + b] = x[(long) b * n + j];
         pool.task.mm_feat = 1;
-        pool.task.mm_xout = xout; pool.task.mm_x = g_xf; pool.task.mm_w = w;
-        pool.task.mm_n = n; pool.task.mm_d = d;
-        pool_dispatch();
-        return;
+        x = g_xf;
     }
 #endif
-    pool.task.mm_xout = xout; pool.task.mm_x = x; pool.task.mm_w = w;
-    pool.task.mm_n = n; pool.task.mm_d = d;
+    pool.task.mm_x = x;
+    // Dispatch waits for all workers before the caller's descriptors expire
+    pool.task.mm_proj = proj;
+    pool.task.mm_count = count;
     pool_dispatch();
+}
+
+void matmul(float* xout, float* x, float* w, int n, int d, int B) {
+    const Projection single = {xout, w, d};
+    matmul_group(x, n, B, &single, 1);
 }
 
 float* forward_batch(Transformer* transformer, int* tokens, int pos, int B) {
@@ -620,9 +639,12 @@ float* forward_batch(Transformer* transformer, int* tokens, int pos, int B) {
 
         // q, k, v for every sequence at once; k and v land in staging buffers
         // and are then copied into each sequence's cache slot for this pos
-        matmul(s->q,  s->xb, w->wq + l * dim * dim,    dim, dim,    B);
-        matmul(s->kb, s->xb, w->wk + l * dim * kv_dim, dim, kv_dim, B);
-        matmul(s->vb, s->xb, w->wv + l * dim * kv_dim, dim, kv_dim, B);
+        const Projection qkv[] = {
+            {s->q,  w->wq + l * dim * dim,    dim},
+            {s->kb, w->wk + l * dim * kv_dim, kv_dim},
+            {s->vb, w->wv + l * dim * kv_dim, kv_dim},
+        };
+        matmul_group(s->xb, dim, B, qkv, 3);
 
         long loff = (long) l * p->seq_len * kv_dim;
         for (int b = 0; b < B; b++) {
@@ -676,8 +698,11 @@ float* forward_batch(Transformer* transformer, int* tokens, int pos, int B) {
                     w->rms_ffn_weight + l * dim, dim);
         }
 
-        matmul(s->hb,  s->xb, w->w1 + l * dim * hidden_dim, dim, hidden_dim, B);
-        matmul(s->hb2, s->xb, w->w3 + l * dim * hidden_dim, dim, hidden_dim, B);
+        const Projection ffn[] = {
+            {s->hb,  w->w1 + l * dim * hidden_dim, hidden_dim},
+            {s->hb2, w->w3 + l * dim * hidden_dim, hidden_dim},
+        };
+        matmul_group(s->xb, dim, B, ffn, 2);
         for (long i = 0; i < (long) B * hidden_dim; i++) {
             float val = s->hb[i];
             val *= (1.0f / (1.0f + expf(-val)));      // SwiGLU
