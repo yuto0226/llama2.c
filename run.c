@@ -48,6 +48,18 @@ typedef struct {
     float* wcls;
 } TransformerWeights;
 
+// Build with -DKV_FP16 to reduce cache storage, keeping computation in FP32
+#ifdef KV_FP16
+#ifndef __FLT16_MANT_DIG__
+#error "KV_FP16 requires compiler support for _Float16"
+#endif
+typedef _Float16 KeyCache;
+typedef _Float16 ValueCache;
+#else
+typedef float KeyCache;
+typedef float ValueCache;
+#endif
+
 typedef struct {
     // current wave of activations
     float *x; // activation at current time stamp (dim,)
@@ -62,8 +74,8 @@ typedef struct {
     float *logits; // output logits
     // Each KV head reads consecutive positions during attention
     // [batch][layer][kv_head][position][head_size]
-    float* key_cache;
-    float* value_cache;
+    KeyCache* key_cache;
+    ValueCache* value_cache;
 } RunState;
 
 typedef struct {
@@ -92,8 +104,8 @@ void malloc_run_state(RunState* s, Config* p) {
     s->q   = calloc(B * p->dim, sizeof(float));
     s->kb  = calloc(B * kv_dim, sizeof(float));
     s->vb  = calloc(B * kv_dim, sizeof(float));
-    s->key_cache   = calloc(B * p->n_layers * p->seq_len * kv_dim, sizeof(float));
-    s->value_cache = calloc(B * p->n_layers * p->seq_len * kv_dim, sizeof(float));
+    s->key_cache   = calloc(B * p->n_layers * p->seq_len * kv_dim, sizeof(*s->key_cache));
+    s->value_cache = calloc(B * p->n_layers * p->seq_len * kv_dim, sizeof(*s->value_cache));
     s->att    = calloc(B * p->n_heads * p->seq_len, sizeof(float));
     s->logits = calloc(B * p->vocab_size, sizeof(float));
     if (!s->x || !s->xb || !s->xb2 || !s->hb || !s->hb2 || !s->q || !s->kb || !s->vb
@@ -268,7 +280,8 @@ typedef struct {
     int mm_feat;                                // x is [n][B], output stays [B][d]
     // TASK_ATTN: B * heads independent (sequence, head) pairs
     float *at_q, *at_att, *at_xb;
-    float *at_kc, *at_vc;
+    KeyCache *at_kc;
+    ValueCache *at_vc;
     const float *at_kb, *at_vb;
     int at_head_size, at_seq_len, at_kv_dim, at_kv_mul, at_pos;
     int at_heads;                               // heads per sequence
@@ -461,6 +474,54 @@ void matmul_kernel(float* xout, const float* x, const float* w,
     }
 }
 
+#ifdef KV_FP16
+static inline void cache_store(_Float16 *dst, const float *src, int n) {
+    int i = 0;
+#ifdef __AVX512F__
+    for (; i + 16 <= n; i += 16) {
+        __m256i packed = _mm512_cvtps_ph(_mm512_loadu_ps(src + i), _MM_FROUND_TO_NEAREST_INT);
+        _mm256_storeu_si256((__m256i_u*)(dst + i), packed);
+    }
+#endif
+    for (; i < n; i++) dst[i] = (_Float16) src[i];
+}
+#endif
+
+#if defined(KV_FP16) && defined(__AVX512F__)
+static inline __m512 cache_load(const _Float16 *src) {
+    return _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i_u*)src));
+}
+
+// For 64-wide heads, convert directly into the FP32 dot products and sums
+static void attn_fp16_64(float *xb, float *att, const float *q,
+                         const KeyCache *kc, const ValueCache *vc, int len) {
+    __m512 q0 = _mm512_loadu_ps(q),      q1 = _mm512_loadu_ps(q + 16);
+    __m512 q2 = _mm512_loadu_ps(q + 32), q3 = _mm512_loadu_ps(q + 48);
+    for (int s = 0; s < len; s++) {
+        const KeyCache *k = kc + (long) s * 64;
+        __m512 a = _mm512_mul_ps(q0, cache_load(k));
+        __m512 b = _mm512_mul_ps(q1, cache_load(k + 16));
+        a = _mm512_fmadd_ps(q2, cache_load(k + 32), a);
+        b = _mm512_fmadd_ps(q3, cache_load(k + 48), b);
+        att[s] = _mm512_reduce_add_ps(_mm512_add_ps(a, b)) * 0.125f;
+    }
+    softmax(att, len);
+    __m512 a0 = _mm512_setzero_ps(), a1 = a0, a2 = a0, a3 = a0;
+    for (int s = 0; s < len; s++) {
+        const ValueCache *v = vc + (long) s * 64;
+        __m512 p = _mm512_set1_ps(att[s]);
+        a0 = _mm512_fmadd_ps(p, cache_load(v),      a0);
+        a1 = _mm512_fmadd_ps(p, cache_load(v + 16), a1);
+        a2 = _mm512_fmadd_ps(p, cache_load(v + 32), a2);
+        a3 = _mm512_fmadd_ps(p, cache_load(v + 48), a3);
+    }
+    _mm512_storeu_ps(xb,      a0);
+    _mm512_storeu_ps(xb + 16, a1);
+    _mm512_storeu_ps(xb + 32, a2);
+    _mm512_storeu_ps(xb + 48, a3);
+}
+#endif
+
 // Flat indices [lo,hi) over B * heads (sequence, head) pairs
 static void attn_kernel(const Task* t, int lo, int hi) {
     int hs = t->at_head_size, kvm = t->at_kv_mul;
@@ -470,16 +531,27 @@ static void attn_kernel(const Task* t, int lo, int hi) {
         float* q   = t->at_q   + (long) b * t->at_dim + h * hs;
         float* att = t->at_att + ((long) b * H + h) * sl;
         long off = (long) b * t->at_kv_seq + t->at_loff + (long) (h / kvm) * sl * hs;
-        float* kc = t->at_kc + off;
-        float* vc = t->at_vc + off;
+        KeyCache* kc = t->at_kc + off;
+        ValueCache* vc = t->at_vc + off;
         // A worker owns all queries sharing this KV head
         if (h % kvm == 0) {
             long src = (long) b * t->at_kv_dim + (h / kvm) * hs;
+#ifdef KV_FP16
+            cache_store(kc + (long) pos * hs, t->at_kb + src, hs);
+            cache_store(vc + (long) pos * hs, t->at_vb + src, hs);
+#else
             memcpy(kc + (long) pos * hs, t->at_kb + src, hs * sizeof(float));
             memcpy(vc + (long) pos * hs, t->at_vb + src, hs * sizeof(float));
+#endif
         }
+#if defined(KV_FP16) && defined(__AVX512F__)
+        if (hs == 64) {
+            attn_fp16_64(t->at_xb + (long) b * t->at_dim + h * hs, att, q, kc, vc, pos + 1);
+            continue;
+        }
+#endif
         for (int s = 0; s <= pos; s++) {
-            const float* k = kc + (long) s * hs;
+            const KeyCache* k = kc + (long) s * hs;
             float score = 0.0f;
             for (int i = 0; i < hs; i++) score += q[i] * k[i];
             att[s] = score / sqrtf(hs);
@@ -488,7 +560,7 @@ static void attn_kernel(const Task* t, int lo, int hi) {
         float* xb = t->at_xb + (long) b * t->at_dim + h * hs;
         memset(xb, 0, hs * sizeof(float));
         for (int s = 0; s <= pos; s++) {
-            const float* v = vc + (long) s * hs;
+            const ValueCache* v = vc + (long) s * hs;
             float a = att[s];
             for (int i = 0; i < hs; i++) xb[i] += a * v[i];
         }
