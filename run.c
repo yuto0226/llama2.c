@@ -246,6 +246,8 @@ void softmax(float* x, int size) {
 
 #define POOL_MAX 256
 
+#define FEAT_GMAX 2                         // widest batch the zmm path takes, B = 16 * FEAT_GMAX
+
 typedef enum { TASK_MATMUL = 1, TASK_ATTN } TaskKind;
 
 typedef struct {
@@ -331,33 +333,53 @@ static inline void dot_batch(float *out, const float *x, const float *row,
 // once and then hit in L1 for the other B-1 sequences, so the bytes moved per
 // pass are independent of B
 #ifdef __AVX512F__
-// Rows [lo,hi) with X already transposed to [n][B], B == 16 so the batch fills
-// one zmm exactly. Eight rows share each load of x, and the accumulators never
-// leave registers, so there is no horizontal reduction
-static void matmul_kernel_feat(float* xout, const float* x, const float* w,
-                               int n, int d, int lo, int hi) {
-    // xout is [B][d], so the sixteen results of one row are d apart
-    const __m512i off = _mm512_mullo_epi32(_mm512_set1_epi32(d),
-        _mm512_setr_epi32(0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15));
+// Rows [lo,hi) with X already transposed to [n][B], B a multiple of 16 so the
+// batch fills G = B/16 zmm exactly. Eight rows share each load of x and the
+// accumulators never leave registers, so nothing is reduced horizontally.
+// Every caller passes a constant G, which is what lets GCC unroll both loops
+static inline __attribute__((always_inline)) void feat_block(
+        float* xout, const float* x, const float* w, int n, int d,
+        int lo, int hi, int G) {
+    const int B = 16 * G;
+    // xout is [B][d], so sequence 16g+lane of row i sits at (16g+lane)*d
+    __m512i off[FEAT_GMAX];
+    for (int g = 0; g < G; g++)
+        off[g] = _mm512_mullo_epi32(_mm512_set1_epi32(d),
+                     _mm512_add_epi32(_mm512_set1_epi32(16 * g),
+                         _mm512_setr_epi32(0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15)));
     int i = lo;
     for (; i + 8 <= hi; i += 8) {
-        __m512 a[8];
-        for (int u = 0; u < 8; u++) a[u] = _mm512_setzero_ps();
+        __m512 a[8][FEAT_GMAX];
+        for (int u = 0; u < 8; u++)
+            for (int g = 0; g < G; g++) a[u][g] = _mm512_setzero_ps();
         const float* r = w + (long) i * n;
         for (int j = 0; j < n; j++) {
-            __m512 xv = _mm512_loadu_ps(x + (long) j * 16);
-            for (int u = 0; u < 8; u++)
-                a[u] = _mm512_fmadd_ps(_mm512_set1_ps(r[j + (long) u * n]), xv, a[u]);
+            for (int g = 0; g < G; g++) {
+                __m512 xv = _mm512_loadu_ps(x + (long) j * B + 16 * g);
+                for (int u = 0; u < 8; u++)
+                    a[u][g] = _mm512_fmadd_ps(_mm512_set1_ps(r[j + (long) u * n]), xv, a[u][g]);
+            }
         }
-        for (int u = 0; u < 8; u++) _mm512_i32scatter_ps(xout + i + u, off, a[u], 4);
+        for (int u = 0; u < 8; u++)
+            for (int g = 0; g < G; g++) _mm512_i32scatter_ps(xout + i + u, off[g], a[u][g], 4);
     }
     for (; i < hi; i++) {                       // tail rows, one at a time
-        __m512 acc = _mm512_setzero_ps();
+        __m512 acc[FEAT_GMAX];
+        for (int g = 0; g < G; g++) acc[g] = _mm512_setzero_ps();
         const float* r = w + (long) i * n;
-        for (int j = 0; j < n; j++)
-            acc = _mm512_fmadd_ps(_mm512_set1_ps(r[j]), _mm512_loadu_ps(x + (long) j * 16), acc);
-        _mm512_i32scatter_ps(xout + i, off, acc, 4);
+        for (int j = 0; j < n; j++) {
+            __m512 wb = _mm512_set1_ps(r[j]);
+            for (int g = 0; g < G; g++)
+                acc[g] = _mm512_fmadd_ps(wb, _mm512_loadu_ps(x + (long) j * B + 16 * g), acc[g]);
+        }
+        for (int g = 0; g < G; g++) _mm512_i32scatter_ps(xout + i, off[g], acc[g], 4);
     }
+}
+
+static void matmul_kernel_feat(float* xout, const float* x, const float* w,
+                               int n, int d, int B, int lo, int hi) {
+    if (B == 16)      feat_block(xout, x, w, n, d, lo, hi, 1);
+    else if (B == 32) feat_block(xout, x, w, n, d, lo, hi, 2);
 }
 #endif
 
@@ -427,7 +449,7 @@ static void pool_chunk(const Task* t, int id, int n) {
         int lo = (int) ((long) d * id / n), hi = (int) ((long) d * (id + 1) / n);
 #ifdef __AVX512F__
         if (t->mm_feat) {
-            matmul_kernel_feat(t->mm_xout, t->mm_x, t->mm_w, t->mm_n, d, lo, hi);
+            matmul_kernel_feat(t->mm_xout, t->mm_x, t->mm_w, t->mm_n, d, t->batch, lo, hi);
             return;
         }
 #endif
@@ -520,10 +542,10 @@ void matmul(float* xout, float* x, float* w, int n, int d, int B) {
     pool.task.batch = B;
     pool.task.mm_feat = 0;
 #ifdef __AVX512F__
-    if (B == 16) {
-        fit(&g_xf, &g_xf_n, (long) n * 16);
+    if (B == 16 || B == 32) {
+        fit(&g_xf, &g_xf_n, (long) n * B);
         for (int j = 0; j < n; j++)
-            for (int b = 0; b < 16; b++) g_xf[(long) j * 16 + b] = x[(long) b * n + j];
+            for (int b = 0; b < B; b++) g_xf[(long) j * B + b] = x[(long) b * n + j];
         pool.task.mm_feat = 1;
         pool.task.mm_xout = xout; pool.task.mm_x = g_xf; pool.task.mm_w = w;
         pool.task.mm_n = n; pool.task.mm_d = d;
