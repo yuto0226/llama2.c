@@ -69,6 +69,16 @@ run_cuda_host.o: run.c run_cuda.h
 run_cuda: run_cuda.cu run_cuda.h run_cuda_host.o
 	$(NVCC) -O3 -std=c++17 -arch=$(CUDA_ARCH) run_cuda.cu run_cuda_host.o -lm -o $@
 
+# Optional strict FP32 comparison, with the same CLI and checkpoints as run_cuda.
+.PHONY: cublas
+cublas: run_cublas
+
+run_cublas_host.o: run.c run_cuda.h
+	$(CC) -O3 -DUSE_CUDA -DUSE_CUBLAS -c run.c -o $@
+
+run_cublas: run_cuda.cu run_cuda.h run_cublas_host.o
+	$(NVCC) -O3 -std=c++17 -arch=$(CUDA_ARCH) -DUSE_CUBLAS run_cuda.cu run_cublas_host.o -lcublas -lm -o $@
+
 # run all tests
 .PHONY: test
 test:
@@ -90,4 +100,4 @@ testcc:
 .PHONY: clean
 clean:
 	rm -f run
-	rm -f runq run_cuda run_cuda_host.o
+	rm -f runq run_cuda run_cuda_host.o run_cublas run_cublas_host.o

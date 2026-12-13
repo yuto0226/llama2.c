@@ -7,6 +7,44 @@
 #include <stdlib.h>
 #include "run_cuda.h"
 
+#ifdef USE_CUBLAS
+#include <cublas_v2.h>
+
+struct GpuBlas {
+    cublasHandle_t handle;
+};
+
+static void check_blas(cublasStatus_t rc, const char *op, int line) {
+    if (rc == CUBLAS_STATUS_SUCCESS) return;
+    fprintf(stderr, "cuBLAS error at run_cuda.cu:%d (%s): status %d\n", line, op, (int)rc);
+    exit(EXIT_FAILURE);
+}
+#define BLAS(call) check_blas((call), #call, __LINE__)
+
+GpuBlas *gpu_blas_create(void) {
+    GpuBlas *blas = new GpuBlas;
+    BLAS(cublasCreate(&blas->handle));
+    BLAS(cublasSetMathMode(blas->handle, CUBLAS_PEDANTIC_MATH));
+    return blas;
+}
+
+void gpu_blas_free(GpuBlas *blas) {
+    BLAS(cublasDestroy(blas->handle));
+    delete blas;
+}
+
+void gpu_blas_matmul(GpuBlas *blas, float *out, const float *x, const float *weights,
+                     int n, int rows, int batch) {
+    // Row-major X [batch,n] and W [rows,n] already store column-major
+    // X^T and W^T. Compute Y^T = W X^T directly in the output buffer.
+    const float alpha = 1.0f, beta = 0.0f;
+    BLAS(cublasGemmEx(blas->handle, CUBLAS_OP_T, CUBLAS_OP_N, rows, batch, n,
+                      &alpha, weights, CUDA_R_32F, n, x, CUDA_R_32F, n,
+                      &beta, out, CUDA_R_32F, rows, CUBLAS_COMPUTE_32F_PEDANTIC,
+                      CUBLAS_GEMM_DEFAULT));
+}
+#endif
+
 static void check(cudaError_t rc, const char *op, int line) {
     if (rc == cudaSuccess) return;
     fprintf(stderr, "CUDA error at run_cuda.cu:%d (%s): %s\n", line, op, cudaGetErrorString(rc));

@@ -13,6 +13,14 @@ void gpu_free(void *ptr);
 void gpu_upload(void *device, const void *host, size_t bytes);
 void gpu_download(void *host, const void *device, size_t bytes);
 
+#ifdef USE_CUBLAS
+typedef struct GpuBlas GpuBlas;
+GpuBlas *gpu_blas_create(void);
+void gpu_blas_free(GpuBlas *blas);
+void gpu_blas_matmul(GpuBlas *blas, float *out, const float *x, const float *weights,
+                     int n, int rows, int batch);
+#endif
+
 void gpu_wait(void);
 void gpu_argmax(int *ids, const float *logits, int vocab, int batch);
 void gpu_embed(float *x, const float *table, const int *tokens, int dim, int batch);

@@ -136,7 +136,7 @@ typedef struct {
     float *xb; // same, but inside a residual branch (dim,)
     float *xb2; // an additional buffer just for convenience (dim,)
     float *hb; // buffer for hidden dimension in the ffn (hidden_dim,)
-#ifndef USE_CUDA
+#if !defined(USE_CUDA) || defined(USE_CUBLAS)
     float *hb2; // buffer for hidden dimension in the ffn (hidden_dim,)
 #endif
     float *q; // query (dim,)
@@ -149,6 +149,9 @@ typedef struct {
     KeyCache* key_cache;
     ValueCache* value_cache;
 #ifdef USE_CUDA
+#ifdef USE_CUBLAS
+    GpuBlas *blas;
+#endif
     int capacity;
     int *tokens; // device input IDs, reused for greedy output
     float *host_logits; // output for the existing CPU sampler
@@ -188,6 +191,9 @@ void malloc_run_state(RunState* s, Config* p) {
         fprintf(stderr, "Unsupported CUDA batch or cache size\n");
         exit(EXIT_FAILURE);
     }
+#ifdef USE_CUBLAS
+    s->blas = gpu_blas_create();
+#endif
     s->capacity = g_batch;
     s->tokens = gpu_alloc(B, sizeof(int));
     s->host_logits = malloc((size_t)B * p->vocab_size * sizeof(float));
@@ -197,7 +203,7 @@ void malloc_run_state(RunState* s, Config* p) {
     s->xb  = state_alloc(B * p->dim, sizeof(float));
     s->xb2 = state_alloc(B * p->dim, sizeof(float));
     s->hb  = state_alloc(B * p->hidden_dim, sizeof(float));
-#ifndef USE_CUDA
+#if !defined(USE_CUDA) || defined(USE_CUBLAS)
     s->hb2 = state_alloc(B * p->hidden_dim, sizeof(float));
 #endif
     s->q   = state_alloc(B * p->dim, sizeof(float));
@@ -208,7 +214,7 @@ void malloc_run_state(RunState* s, Config* p) {
     s->att    = state_alloc(B * p->n_heads * p->seq_len, sizeof(float));
     s->logits = state_alloc(B * p->vocab_size, sizeof(float));
     if (!s->x || !s->xb || !s->xb2 || !s->hb || !s->q || !s->kb || !s->vb
-#ifndef USE_CUDA
+#if !defined(USE_CUDA) || defined(USE_CUBLAS)
      || !s->hb2
 #endif
      || !s->key_cache || !s->value_cache || !s->att || !s->logits) {
@@ -222,7 +228,7 @@ void free_run_state(RunState* s) {
     state_free(s->xb);
     state_free(s->xb2);
     state_free(s->hb);
-#ifndef USE_CUDA
+#if !defined(USE_CUDA) || defined(USE_CUBLAS)
     state_free(s->hb2);
 #endif
     state_free(s->q);
@@ -233,6 +239,9 @@ void free_run_state(RunState* s) {
     state_free(s->key_cache);
     state_free(s->value_cache);
 #ifdef USE_CUDA
+#ifdef USE_CUBLAS
+    gpu_blas_free(s->blas);
+#endif
     gpu_free(s->tokens);
     free(s->host_logits);
 #endif
@@ -535,6 +544,16 @@ void softmax(float* x, int size) {
 }
 
 #ifdef USE_CUDA
+static void gpu_linear(RunState *s, float *out, const float *x, const float *w,
+                       int n, int rows, int batch) {
+#ifdef USE_CUBLAS
+    gpu_blas_matmul(s->blas, out, x, w, n, rows, batch);
+#else
+    (void)s;
+    gpu_matmul(out, x, w, n, rows, batch);
+#endif
+}
+
 static void forward_device(Transformer *transformer, int *tokens, int pos, int B) {
     Config *p = &transformer->config;
     TransformerWeights *w = &transformer->weights;
@@ -559,22 +578,34 @@ static void forward_device(Transformer *transformer, int *tokens, int pos, int B
         float *keys = s->key_cache + l * layer_size;
         float *values = s->value_cache + l * layer_size;
         gpu_rmsnorm(s->xb, s->x, w->rms_att_weight + l * dim, dim, B);
+#ifdef USE_CUBLAS
+        gpu_linear(s, s->q, s->xb, w->wq + l * dim * dim, dim, dim, B);
+        gpu_linear(s, s->kb, s->xb, w->wk + l * kv * dim, dim, kv, B);
+        gpu_linear(s, s->vb, s->xb, w->wv + l * kv * dim, dim, kv, B);
+#else
         gpu_qkv(s->q, s->kb, s->vb, s->xb, w->wq + l * dim * dim,
                 w->wk + l * kv * dim, w->wv + l * kv * dim, dim, kv, B);
+#endif
         gpu_rope_cache(s->q, s->kb, s->vb, keys, values, dim, kv, hs, p->seq_len, stride, pos, B);
         gpu_attention(s->xb, s->att, s->q, keys, values, p->n_heads, p->n_kv_heads,
                       hs, p->seq_len, stride, pos, B);
-        gpu_matmul(s->xb2, s->xb, w->wo + l * dim * dim, dim, dim, B);
+        gpu_linear(s, s->xb2, s->xb, w->wo + l * dim * dim, dim, dim, B);
         gpu_add(s->x, s->xb2, dim, B);
 
         gpu_rmsnorm(s->xb, s->x, w->rms_ffn_weight + l * dim, dim, B);
+#ifdef USE_CUBLAS
+        gpu_linear(s, s->hb, s->xb, w->w1 + l * hidden * dim, dim, hidden, B);
+        gpu_linear(s, s->hb2, s->xb, w->w3 + l * hidden * dim, dim, hidden, B);
+        gpu_swiglu(s->hb, s->hb2, hidden, B);
+#else
         gpu_ffn_swiglu(s->hb, s->xb, w->w1 + l * hidden * dim, w->w3 + l * hidden * dim,
                        dim, hidden, B);
-        gpu_matmul(s->xb, s->hb, w->w2 + l * dim * hidden, hidden, dim, B);
+#endif
+        gpu_linear(s, s->xb, s->hb, w->w2 + l * dim * hidden, hidden, dim, B);
         gpu_add(s->x, s->xb, dim, B);
     }
     gpu_rmsnorm(s->x, s->x, w->rms_final_weight, dim, B);
-    gpu_matmul(s->logits, s->x, w->wcls, dim, p->vocab_size, B);
+    gpu_linear(s, s->logits, s->x, w->wcls, dim, p->vocab_size, B);
 }
 
 // Keep the full vocabulary available for callers that need the scores
