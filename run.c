@@ -381,6 +381,32 @@ static void matmul_kernel_feat(float* xout, const float* x, const float* w,
     if (B == 16)      feat_block(xout, x, w, n, d, lo, hi, 1);
     else if (B == 32) feat_block(xout, x, w, n, d, lo, hi, 2);
 }
+
+// Three rows by eight sequences leave room for weights and an input
+// alongside the 24 vector accumulators. The caller handles partial tiles
+static inline void dot_tile(float *out, const float *x, const float *w,
+                            int n, int d) {
+    __m512 a[8] = {0}, b[8] = {0}, c[8] = {0};
+    for (int j = 0; j < n; j += 16) {
+        __m512 w0 = _mm512_loadu_ps(w + j);
+        __m512 w1 = _mm512_loadu_ps(w + n + j);
+        __m512 w2 = _mm512_loadu_ps(w + 2L*n + j);
+        #pragma GCC unroll 8
+        for (int k = 0; k < 8; ++k) {
+            __m512 v = _mm512_loadu_ps(x + (long)k*n + j);
+            a[k] = _mm512_fmadd_ps(w0, v, a[k]);
+            b[k] = _mm512_fmadd_ps(w1, v, b[k]);
+            c[k] = _mm512_fmadd_ps(w2, v, c[k]);
+        }
+    }
+    #pragma GCC unroll 8
+    for (int k = 0; k < 8; ++k) {
+        float *y = out + (long)k*d;
+        y[0] = _mm512_reduce_add_ps(a[k]);
+        y[1] = _mm512_reduce_add_ps(b[k]);
+        y[2] = _mm512_reduce_add_ps(c[k]);
+    }
+}
 #endif
 
 void matmul_kernel(float* xout, const float* x, const float* w,
@@ -395,6 +421,16 @@ void matmul_kernel(float* xout, const float* x, const float* w,
         }
         return;
     }
+#ifdef __AVX512F__
+    // B=16 and B=32 use the feature-major kernel upstream of this call
+    // Handle full tiles here and leave remaining rows to the general kernel
+    if (B >= 8 && B % 8 == 0 && n % 16 == 0) {
+        for (; lo <= hi - 3; lo += 3)
+            for (int b = 0; b < B; b += 8)
+                dot_tile(xout + (long)b*d + lo, x + (long)b*n,
+                         w + (long)lo*n, n, d);
+    }
+#endif
     for (int i = lo; i < hi; i++) {
         const float* row = w + (long) i * n;
         // Consume groups from largest to smallest. Only one lane can remain
