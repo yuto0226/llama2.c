@@ -80,7 +80,7 @@ int g_batch = 1;   // set from -b before build_transformer
 void malloc_run_state(RunState* s, Config* p) {
     // Activations are batch-major: [B][dim]. The matmul kernel wants each
     // sequence's vector contiguous, and so do attention and the elementwise
-    // ops, so no transpose is needed anywhere.
+    // ops, so no transpose is needed anywhere
     int kv_dim = (p->dim * p->n_kv_heads) / p->n_heads;
     long B = g_batch;
     s->x   = calloc(B * p->dim, sizeof(float));
@@ -221,11 +221,11 @@ void softmax(float* x, int size) {
     }
 }
 
-// Persistent thread pool, replacing OpenMP's fork/join.
+// Persistent thread pool, replacing OpenMP's fork/join
 //
 // Waiting is yield-then-block with no spinning by default: the parallel
 // regions are short and memory-bound, so a thread that finished early and
-// spins steals bandwidth from the threads still working.
+// spins steals bandwidth from the threads still working
 //
 // Env: POOL_THREADS=<n>  (default: physical cores)
 //      POOL_BIND=none    (default: bind to physical cores first)
@@ -290,7 +290,7 @@ static int pool_smt_active(void) {
 }
 
 // SMT siblings are adjacent pairs here: (0,1) (2,3) ... so physical cores are
-// the even CPUs. Fill those first, then the siblings.
+// the even CPUs. Fill those first, then the siblings
 static int pool_cpu_for(int id, int ncpu, int smt) {
     if (!smt) return id % ncpu;
     int nphys = ncpu / 2;
@@ -310,8 +310,8 @@ static void pool_bind(int id) {
 
 // ---- kernel layer ----------------------------------------------------------
 
-// One row of W shared by a small group of independent sequences.
-// All callers pass a constant width so GCC can unroll the lane loop.
+// One row of W shared by a small group of independent sequences
+// All callers pass a constant width so GCC can unroll the lane loop
 static inline void dot_batch(float *out, const float *x, const float *row,
                              int n, int d, int width) {
     float sum[8] = {0};
@@ -324,14 +324,14 @@ static inline void dot_batch(float *out, const float *x, const float *row,
         out[(long)k * d] = sum[k];
 }
 
-// Rows [lo,hi) of W (d,n) against every sequence in X (B,n).
+// Rows [lo,hi) of W (d,n) against every sequence in X (B,n)
 //
 // The b loop sits inside the row loop on purpose: row i is pulled from DRAM
 // once and then hit in L1 for the other B-1 sequences, so the bytes moved per
-// pass are independent of B.
+// pass are independent of B
 void matmul_kernel(float* xout, const float* x, const float* w,
                    int n, int d, int B, int lo, int hi) {
-    // Specialize the common single-sequence shape, leaving SIMD selection to GCC.
+    // Specialize the common single-sequence shape, leaving SIMD selection to GCC
     if (B == 1) {
         for (int i = lo; i < hi; ++i) {
             const float *row = w + (long)i * n;
@@ -343,7 +343,7 @@ void matmul_kernel(float* xout, const float* x, const float* w,
     }
     for (int i = lo; i < hi; i++) {
         const float* row = w + (long) i * n;
-        // Consume groups from largest to smallest. Only one lane can remain.
+        // Consume groups from largest to smallest. Only one lane can remain
         int b = 0;
         for (; b <= B - 8; b += 8)
             dot_batch(xout + (long)b*d + i, x + (long)b*n, row, n, d, 8);
@@ -360,7 +360,7 @@ void matmul_kernel(float* xout, const float* x, const float* w,
     }
 }
 
-// Flat indices [lo,hi) over B * heads (sequence, head) pairs.
+// Flat indices [lo,hi) over B * heads (sequence, head) pairs
 static void attn_kernel(const Task* t, int lo, int hi) {
     int hs = t->at_head_size, kvd = t->at_kv_dim, kvm = t->at_kv_mul;
     int pos = t->at_pos, sl = t->at_seq_len, H = t->at_heads;
@@ -497,7 +497,7 @@ float* forward_batch(Transformer* transformer, int* tokens, int pos, int B) {
         }
 
         // q, k, v for every sequence at once; k and v land in staging buffers
-        // and are then copied into each sequence's cache slot for this pos.
+        // and are then copied into each sequence's cache slot for this pos
         matmul(s->q,  s->xb, w->wq + l * dim * dim,    dim, dim,    B);
         matmul(s->kb, s->xb, w->wk + l * dim * kv_dim, dim, kv_dim, B);
         matmul(s->vb, s->xb, w->wv + l * dim * kv_dim, dim, kv_dim, B);
@@ -511,7 +511,7 @@ float* forward_batch(Transformer* transformer, int* tokens, int pos, int B) {
         }
 
         // RoPE on q, and on the k just written into the cache. The angle
-        // depends only on pos and i % head_size, so there are head_size/2 of them.
+        // depends only on pos and i % head_size, so there are head_size/2 of them
         int nang = head_size / 2;
         float fcr[nang], fci[nang];
         for (int a = 0; a < nang; a++) {

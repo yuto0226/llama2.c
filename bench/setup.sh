@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Fetch the test models and build the three upstream baselines, out of
-# upstream/master:run.c rather than the working tree, which is what changes.
+# upstream/master:run.c rather than the working tree, which is what changes
 set -euo pipefail
 cd "$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"
 

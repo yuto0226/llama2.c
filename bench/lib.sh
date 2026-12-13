@@ -1,5 +1,5 @@
 # Shared by every script in bench/. Source it first; it parses the common
-# arguments, moves to the repo root, and defines med().
+# arguments, moves to the repo root, and defines med()
 set -u
 MODEL="${1:-stories110M.bin}"
 N="${2:-64}"
@@ -8,7 +8,7 @@ SEED=42
 cd "$(cd "$(dirname "${BASH_SOURCE[1]}")/.." && pwd)"
 
 # Median tok/s over REPS runs of the given command. Reads the aggregate figure
-# when the binary prints one, so B > 1 reports total throughput.
+# when the binary prints one, so B > 1 reports total throughput
 med() {
   local r v
   local -a xs=()

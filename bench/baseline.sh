@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Thread-scaling sweep over the upstream baselines, the reference these
-# optimisations are measured against.
+# optimisations are measured against
 #   REPS=9 THREADS="1 2 4 8" bench/baseline.sh stories110M.bin 128
 . "$(dirname "$0")/lib.sh"
 

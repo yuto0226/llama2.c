@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Cycles against instructions, which is what tells memory stalls from real
 # work. Only these two events, so the counters are exact: asking for more
-# makes perf time-share them and report extrapolated values.
+# makes perf time-share them and report extrapolated values
 #   bench/profile.sh [model.bin] [n_tokens] [threads] [batch]
 . "$(dirname "$0")/lib.sh"
 command -v perf >/dev/null || { echo "perf not found; run this on a cluster node" >&2; exit 1; }

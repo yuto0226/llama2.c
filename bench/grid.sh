@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Aggregate tok/s over both axes at once: threads (scheduling) x batch.
+# Aggregate tok/s over both axes at once: threads (scheduling) x batch
 #   THREADS="1 2 4 8" BATCH="1 4 16" bench/grid.sh stories110M.bin 64
 . "$(dirname "$0")/lib.sh"
 
