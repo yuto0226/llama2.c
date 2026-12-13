@@ -1,5 +1,5 @@
 // FP32 CUDA baseline. The C driver owns the model, tokenizer and sampler.
-// All kernels use the default stream. Only the final logits travel back to the host.
+// The default stream orders the projections, selection and host transfers.
 #include <cuda_runtime.h>
 #include <math_constants.h>
 #include <stdint.h>
@@ -66,6 +66,48 @@ __device__ float reduce(float x) {
         __syncthreads();
     }
     return partial[0];
+}
+
+// Reduce scores and IDs together so a tie across warps still picks the
+// first token, as in sample_argmax's left-to-right scan.
+struct Candidate {
+    float score;
+    int id;
+};
+
+__device__ Candidate warp_best(Candidate best) {
+    for (int step = lanes / 2; step > 0; step /= 2) {
+        float score = __shfl_down_sync(0xffffffffu, best.score, step);
+        int id = __shfl_down_sync(0xffffffffu, best.id, step);
+        if (score > best.score || (score == best.score && id < best.id))
+            best = {score, id};
+    }
+    return best;
+}
+
+constexpr int argmax_threads = 256;
+
+__global__ void argmax(int *ids, const float *logits, int vocab) {
+    __shared__ Candidate partial[argmax_threads / lanes];
+    const float *row = logits + (size_t)blockIdx.x * vocab;
+    int t = threadIdx.x;
+    // ID zero also wins when every score is negative infinity
+    Candidate best = {-CUDART_INF_F, 0};
+    for (size_t i = t; i < (size_t)vocab; i += argmax_threads) {
+        float score = row[i];
+        if (score > best.score) best = {score, (int)i};
+    }
+    best = warp_best(best);
+    if (t % lanes == 0) partial[t / lanes] = best;
+    __syncthreads();
+
+    if (t < lanes) {
+        best = t < argmax_threads / lanes ? partial[t] : Candidate{-CUDART_INF_F, 0};
+        best = warp_best(best);
+        // The CPU initializes its running maximum from row[0]. A leading
+        // NaN prevents any replacement, while later NaNs are ignored.
+        if (t == 0) ids[blockIdx.x] = isnan(row[0]) ? 0 : best.id;
+    }
 }
 
 __global__ void embed(float *x, const float *table, const int *ids, int dim) {
@@ -179,6 +221,15 @@ __global__ void swiglu(float *gate, const float *up, int n) {
     gate[i] = (v / (1.0f + expf(-v))) * up[i];
 }
 } // namespace
+
+void gpu_wait(void) {
+    CUDA(cudaStreamSynchronize(0));
+}
+
+void gpu_argmax(int *ids, const float *logits, int vocab, int batch) {
+    argmax<<<batch, argmax_threads>>>(ids, logits, vocab);
+    CUDA(cudaGetLastError());
+}
 
 void gpu_embed(float *x, const float *table, const int *tokens, int dim, int batch) {
     embed<<<dim3(blocks(dim), batch), threads>>>(x, table, tokens, dim);

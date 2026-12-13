@@ -148,7 +148,7 @@ typedef struct {
     ValueCache* value_cache;
 #ifdef USE_CUDA
     int capacity;
-    int *tokens; // device input IDs
+    int *tokens; // device input IDs, reused for greedy output
     float *host_logits; // output for the existing CPU sampler
 #endif
 } RunState;
@@ -526,7 +526,7 @@ void softmax(float* x, int size) {
 }
 
 #ifdef USE_CUDA
-float* forward_batch(Transformer *transformer, int *tokens, int pos, int B) {
+static void forward_device(Transformer *transformer, int *tokens, int pos, int B) {
     Config *p = &transformer->config;
     TransformerWeights *w = &transformer->weights;
     RunState *s = &transformer->state;
@@ -568,7 +568,14 @@ float* forward_batch(Transformer *transformer, int *tokens, int pos, int B) {
     }
     gpu_rmsnorm(s->x, s->x, w->rms_final_weight, dim, B);
     gpu_matmul(s->logits, s->x, w->wcls, dim, p->vocab_size, B);
-    gpu_download(s->host_logits, s->logits, (size_t)B * p->vocab_size * sizeof(float));
+}
+
+// Keep the full vocabulary available for callers that need the scores
+float* forward_batch(Transformer *transformer, int *tokens, int pos, int B) {
+    RunState *s = &transformer->state;
+    forward_device(transformer, tokens, pos, B);
+    size_t count = (size_t)B * transformer->config.vocab_size;
+    gpu_download(s->host_logits, s->logits, count * sizeof(float));
     return s->host_logits;
 }
 #else
@@ -1792,6 +1799,35 @@ long time_in_ms() {
 // ----------------------------------------------------------------------------
 // generation loop
 
+// A nonnegative forced token advances the prompt without consuming an RNG draw.
+static void decode_step(Transformer *transformer, Sampler *sampler, int *tokens,
+                        int pos, int B, int forced, int *next) {
+    int vocab = transformer->config.vocab_size;
+#ifdef USE_CUDA
+    if (sampler->temperature == 0.0f) {
+        RunState *s = &transformer->state;
+        forward_device(transformer, tokens, pos, B);
+        if (forced < 0) {
+            // The embedding kernel has consumed the input IDs on this stream
+            gpu_argmax(s->tokens, s->logits, vocab, B);
+            gpu_download(next, s->tokens, (size_t)B * sizeof(int));
+            return;
+        }
+        // Keep step timing synchronous without copying unused prompt logits
+        gpu_wait();
+    } else
+#endif
+    {
+        float *logits = forward_batch(transformer, tokens, pos, B);
+        if (forced < 0) {
+            for (int b = 0; b < B; b++)
+                next[b] = sample(sampler, logits + (size_t)b * vocab);
+            return;
+        }
+    }
+    for (int b = 0; b < B; b++) next[b] = forced;
+}
+
 void generate(Transformer *transformer, Tokenizer *tokenizer, Sampler *sampler, char *prompt, int steps) {
     char *empty_prompt = "";
     if (prompt == NULL) { prompt = empty_prompt; }
@@ -1812,17 +1848,8 @@ void generate(Transformer *transformer, Tokenizer *tokenizer, Sampler *sampler, 
     int pos = 0;     // position in the sequence
     while (pos < steps) {
 
-        // forward the transformer to get logits for the next token
-        float* logits = forward(transformer, token, pos);
-
-        // advance the state machine
-        if (pos < num_prompt_tokens - 1) {
-            // if we are still processing the input prompt, force the next prompt token
-            next = prompt_tokens[pos + 1];
-        } else {
-            // otherwise sample the next token from the logits
-            next = sample(sampler, logits);
-        }
+        int forced = pos < num_prompt_tokens - 1 ? prompt_tokens[pos + 1] : -1;
+        decode_step(transformer, sampler, &token, pos, 1, forced, &next);
         pos++;
 
         // data-dependent terminating condition: the BOS (=1) token delimits sequences
@@ -1878,7 +1905,6 @@ void generate_batch(Transformer *transformer, Tokenizer *tokenizer, Sampler *sam
         exit(EXIT_FAILURE);
     }
 
-    int vocab = transformer->config.vocab_size;
     int* token = (int*)malloc(B * sizeof(int));
     int* next  = (int*)malloc(B * sizeof(int));
     for (int b = 0; b < B; b++) token[b] = prompt_tokens[0];
@@ -1887,15 +1913,8 @@ void generate_batch(Transformer *transformer, Tokenizer *tokenizer, Sampler *sam
     int pos = 0;
     int diverged = 0;
     while (pos < steps) {
-        float* logits = forward_batch(transformer, token, pos, B);
-
-        for (int b = 0; b < B; b++) {
-            if (pos < num_prompt_tokens - 1) {
-                next[b] = prompt_tokens[pos + 1];
-            } else {
-                next[b] = sample(sampler, logits + (long) b * vocab);
-            }
-        }
+        int forced = pos < num_prompt_tokens - 1 ? prompt_tokens[pos + 1] : -1;
+        decode_step(transformer, sampler, token, pos, B, forced, next);
         // Only greedy decoding requires identical tokens for the shared prompt
         if (sampler->temperature == 0.0f) {
             for (int b = 1; b < B; b++) if (next[b] != next[0]) diverged = 1;
@@ -1991,9 +2010,7 @@ void chat(Transformer *transformer, Tokenizer *tokenizer, Sampler *sampler,
         // EOS (=2) token ends the Assistant turn
         if (token == 2) { user_turn = 1; }
 
-        // forward the transformer to get logits for the next token
-        float* logits = forward(transformer, token, pos);
-        next = sample(sampler, logits);
+        decode_step(transformer, sampler, &token, pos, 1, -1, &next);
         pos++;
 
         if (user_idx >= num_prompt_tokens && next != 2) {
