@@ -29,36 +29,52 @@ typedef struct {
     int seq_len; // max sequence length
 } Config;
 
-#if defined(ACT_INT8) && !defined(WEIGHT_INT8)
-#error "ACT_INT8 requires WEIGHT_INT8"
+// Weight flags select the in-memory representation of an FP32 checkpoint
+#if defined(WEIGHT_INT8) + defined(WEIGHT_INT4) + defined(WEIGHT_FP16) > 1
+#error "Select only one weight format"
+#endif
+#if defined(WEIGHT_INT8) || defined(WEIGHT_INT4)
+#define QUANT_WEIGHTS
+#endif
+#if defined(ACT_INT8) && !defined(QUANT_WEIGHTS)
+#error "ACT_INT8 requires WEIGHT_INT8 or WEIGHT_INT4"
+#endif
+#if defined(WEIGHT_INT4) && !defined(ACT_INT8)
+#error "WEIGHT_INT4 requires ACT_INT8"
 #endif
 
-// The flags select the in-memory representation of an FP32 checkpoint
-#if defined(WEIGHT_INT8) && defined(WEIGHT_FP16)
-#error "Select either WEIGHT_INT8 or WEIGHT_FP16"
-#endif
-#ifdef WEIGHT_INT8
-// One FP32 scale per 64 weight codes. Vector loads start on multiples
-// of 16 within a row, so no load crosses a scale boundary
+#ifdef QUANT_WEIGHTS
+// Each group stores 64 weight codes and an FP32 scale
 enum { Q8_GROUP = 64 };
-#ifdef ACT_INT8
+#ifdef WEIGHT_INT4
 typedef uint8_t WeightCode;
-enum { Q8_ZERO = 128 };
+enum { Q8_ZERO = 8, Q_BYTES = Q8_GROUP / 2 };
+#elif defined(ACT_INT8)
+typedef uint8_t WeightCode;
+enum { Q8_ZERO = 128, Q_BYTES = Q8_GROUP };
 #else
 typedef int8_t WeightCode;
-enum { Q8_ZERO = 0 };
+enum { Q8_ZERO = 0, Q_BYTES = Q8_GROUP };
 #endif
 typedef struct {
-    WeightCode q[Q8_GROUP];
+    WeightCode q[Q_BYTES];
     float scale;
 } Weight;
 typedef float NormWeight;
 
 // Each matrix row starts at a block boundary, even for a short last group
 static inline int weight_stride(int n) { return 1 + (n - 1) / Q8_GROUP; }
+static inline int weight_code(const Weight *g, int k) {
+#ifdef WEIGHT_INT4
+    // The low nibble holds feature k, the high nibble feature k + 32
+    return (g->q[k % Q_BYTES] >> (k < Q_BYTES ? 0 : 4)) & 15;
+#else
+    return g->q[k];
+#endif
+}
 static inline float weight_at(const Weight *row, int j) {
     const Weight *g = row + j / Q8_GROUP;
-    return (g->q[j % Q8_GROUP] - Q8_ZERO) * g->scale;
+    return (weight_code(g, j % Q8_GROUP) - Q8_ZERO) * g->scale;
 }
 #else
 #ifdef WEIGHT_FP16
@@ -175,7 +191,7 @@ void free_run_state(RunState* s) {
     free(s->value_cache);
 }
 
-#ifndef WEIGHT_INT8
+#ifndef QUANT_WEIGHTS
 void memory_map_weights(TransformerWeights *w, Config* p, Weight* ptr, int shared_weights) {
     int head_size = p->dim / p->n_heads;
     // make sure the multiplications below are done in 64bit to fit the parameter counts of 13B+ models
@@ -208,7 +224,7 @@ void memory_map_weights(TransformerWeights *w, Config* p, Weight* ptr, int share
 }
 #endif
 
-#if defined(WEIGHT_FP16) || defined(WEIGHT_INT8)
+#if defined(WEIGHT_FP16) || defined(QUANT_WEIGHTS)
 static size_t check_payload(FILE *file, const Config *p, ssize_t bytes, int shared) {
     if (bytes <= (ssize_t) sizeof(Config) || (bytes - sizeof(Config)) % sizeof(float) ||
         p->dim <= 0 || p->hidden_dim <= 0 || p->n_layers <= 0 || p->vocab_size <= 0 ||
@@ -253,7 +269,7 @@ static Weight *read_fp16_weights(FILE *file, size_t count) {
 }
 #endif
 
-#ifdef WEIGHT_INT8
+#ifdef QUANT_WEIGHTS
 static void read_floats(FILE *file, float *dst, size_t n) {
     if (fread(dst, sizeof(float), n, file) != n) {
         fprintf(stderr, "Failed to read weights\n");
@@ -278,17 +294,28 @@ static Weight *pack_matrix(FILE *file, Weight **next, float *row, size_t rows, i
                 if (bits > maximum) maximum = bits;
             }
             if (maximum >= 0x7f800000u) {
-                fprintf(stderr, "Non-finite INT8 weight\n");
+                fprintf(stderr, "Non-finite weight\n");
                 exit(EXIT_FAILURE);
             }
             float peak;
             memcpy(&peak, &maximum, sizeof(peak));
+#ifdef WEIGHT_INT4
+            g->scale = peak / 7.0f;
+            float factor = peak >= 0x1p-120f ? 7.0f / peak : 0.0f;
+            uint8_t q[Q8_GROUP];
+            for (int k = 0; k < len; k++)
+                q[k] = Q8_ZERO + (int8_t) nearbyintf(row[j + k] * factor);
+            if (len < Q8_GROUP) memset(q + len, Q8_ZERO, Q8_GROUP - len);
+            for (int k = 0; k < Q_BYTES; k++)
+                g->q[k] = q[k] | (q[k + Q_BYTES] << 4);
+#else
             g->scale = peak / 127.0f;
             // A vanishing scale cannot be inverted safely
             float factor = peak >= 0x1p-120f ? 127.0f / peak : 0.0f;
             for (int k = 0; k < len; k++)
                 g->q[k] = Q8_ZERO + (int8_t) nearbyintf(row[j + k] * factor);
             if (len < Q8_GROUP) memset(g->q + len, Q8_ZERO, Q8_GROUP - len);
+#endif
             j += len;
         }
     }
@@ -296,7 +323,7 @@ static Weight *pack_matrix(FILE *file, Weight **next, float *row, size_t rows, i
 }
 
 // Preserve the original order and keep the small RMSNorm vectors in FP32
-static Weight *read_int8_weights(FILE *file, const Config *p, TransformerWeights *w, int shared) {
+static Weight *read_quant_weights(FILE *file, const Config *p, TransformerWeights *w, int shared) {
     size_t d = p->dim, h = p->hidden_dim, l = p->n_layers;
     size_t kv = d / p->n_heads * p->n_kv_heads;
     size_t embed = (size_t) p->vocab_size * (shared ? 1 : 2);
@@ -354,10 +381,10 @@ void read_checkpoint(char* checkpoint, Config* config, TransformerWeights* weigh
     // figure out the file size
     fseek(file, 0, SEEK_END); // move file pointer to end of file
     *file_size = ftell(file); // get the file size, in bytes
-#ifdef WEIGHT_INT8
+#ifdef QUANT_WEIGHTS
     *fd = -1;
     check_payload(file, config, *file_size, shared_weights);
-    *data = read_int8_weights(file, config, weights, shared_weights);
+    *data = read_quant_weights(file, config, weights, shared_weights);
     fclose(file);
 #elif defined(WEIGHT_FP16)
     *fd = -1;
@@ -395,7 +422,7 @@ void free_transformer(Transformer* t) {
     quant_buffer = NULL;
     quant_bytes = 0;
 #endif
-#if defined(WEIGHT_FP16) || defined(WEIGHT_INT8)
+#if defined(WEIGHT_FP16) || defined(QUANT_WEIGHTS)
     free(t->data);
 #else
     // close the memory mapping
@@ -548,7 +575,7 @@ static void pool_bind(int id) {
 // ---- kernel layer ----------------------------------------------------------
 
 #ifdef ACT_INT8
-// VNNI multiplies unsigned weights (q + 128) by signed activations.
+// VNNI multiplies unsigned weights (q + Q8_ZERO) by signed activations.
 // Correct the offset once per input group before converting back to FP32.
 _Static_assert(Q8_GROUP == 64, "VNNI consumes 64 weights per vector");
 typedef struct {
@@ -574,6 +601,16 @@ static inline Activation quantize_input(const float *x, int len) {
 }
 
 #ifdef __AVX512VNNI__
+static inline __m512i weight_bytes(const Weight *w) {
+#ifdef WEIGHT_INT4
+    __m256i q = _mm256_loadu_si256((const __m256i_u *)w->q);
+    __m512i v = _mm512_inserti64x4(_mm512_castsi256_si512(q), _mm256_srli_epi16(q, 4), 1);
+    return _mm512_and_si512(v, _mm512_set1_epi8(15));
+#else
+    return _mm512_loadu_si512(w->q);
+#endif
+}
+
 // One 32-bit lane per sequence. Each lane consumes four features at a time.
 typedef struct {
     int32_t words[Q8_GROUP / 4][16];
@@ -588,12 +625,22 @@ static inline __attribute__((always_inline)) void dot_int8_tile(
     for (int g = 0; g < groups; g++) {
         __m512i dots[8];
         for (int r = 0; r < rows; r++) dots[r] = _mm512_loadu_si512(x[g].bias);
-        for (int j = 0; j < Q8_GROUP / 4; j++) {
+        for (int j = 0; j < Q_BYTES / 4; j++) {
             __m512i a = _mm512_loadu_si512(x[g].words[j]);
+#ifdef WEIGHT_INT4
+            __m512i b = _mm512_loadu_si512(x[g].words[j + Q_BYTES / 4]);
+#endif
             for (int r = 0; r < rows; r++) {
                 int32_t q;
                 memcpy(&q, w[(long) r * groups + g].q + 4*j, sizeof(q));
+#ifdef WEIGHT_INT4
+                __m512i low = _mm512_set1_epi32(q & 0x0f0f0f0f);
+                __m512i high = _mm512_set1_epi32(((uint32_t)q >> 4) & 0x0f0f0f0f);
+                dots[r] = _mm512_dpbusd_epi32(dots[r], low, a);
+                dots[r] = _mm512_dpbusd_epi32(dots[r], high, b);
+#else
                 dots[r] = _mm512_dpbusd_epi32(dots[r], _mm512_set1_epi32(q), a);
+#endif
             }
         }
         __m512 sx = _mm512_loadu_ps(x[g].scale);
@@ -688,7 +735,7 @@ static void matmul_int8(float *out, const Weight *w, int n, int d, int B, int lo
             __m512 sum = _mm512_setzero_ps();
             for (int g = 0; g < groups; g++) {
                 __m512i bias = _mm512_maskz_set1_epi32(1, a[g].bias);
-                __m512i dot = _mm512_dpbusd_epi32(bias, _mm512_loadu_si512(row[g].q),
+                __m512i dot = _mm512_dpbusd_epi32(bias, weight_bytes(row + g),
                                                         _mm512_loadu_si512(a[g].q));
                 __m512 scale = _mm512_set1_ps(row[g].scale * a[g].scale);
                 sum = _mm512_fmadd_ps(_mm512_cvtepi32_ps(dot), scale, sum);
@@ -698,7 +745,7 @@ static void matmul_int8(float *out, const Weight *w, int n, int d, int B, int lo
             float sum = 0.0f;
             for (int g = 0; g < groups; g++) {
                 int32_t dot = a[g].bias;
-                for (int j = 0; j < Q8_GROUP; j++) dot += row[g].q[j] * a[g].q[j];
+                for (int j = 0; j < Q8_GROUP; j++) dot += weight_code(row + g, j) * a[g].q[j];
                 sum += dot * (row[g].scale * a[g].scale);
             }
             out[(long)b*d + i] = sum;
@@ -1180,7 +1227,7 @@ float* forward_batch(Transformer* transformer, int* tokens, int pos, int B) {
 
     for (int b = 0; b < B; b++) {
         const Weight *embedding = w->token_embedding_table + (long) tokens[b] * stride;
-#if defined(WEIGHT_FP16) || defined(WEIGHT_INT8)
+#if defined(WEIGHT_FP16) || defined(QUANT_WEIGHTS)
         for (int i = 0; i < dim; i++) s->x[(long) b * dim + i] = weight_at(embedding, i);
 #else
         memcpy(s->x + (long) b * dim, embedding, dim * sizeof(float));
