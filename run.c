@@ -310,6 +310,20 @@ static void pool_bind(int id) {
 
 // ---- kernel layer ----------------------------------------------------------
 
+// One row of W shared by a small group of independent sequences.
+// All callers pass a constant width so GCC can unroll the lane loop.
+static inline void dot_batch(float *out, const float *x, const float *row,
+                             int n, int d, int width) {
+    float sum[8] = {0};
+    for (int j = 0; j < n; ++j) {
+        float weight = row[j];
+        for (int k = 0; k < width; ++k)
+            sum[k] += weight * x[(long)k * n + j];
+    }
+    for (int k = 0; k < width; ++k)
+        out[(long)k * d] = sum[k];
+}
+
 // Rows [lo,hi) of W (d,n) against every sequence in X (B,n).
 //
 // The b loop sits inside the row loop on purpose: row i is pulled from DRAM
@@ -329,14 +343,20 @@ void matmul_kernel(float* xout, const float* x, const float* w,
     }
     for (int i = lo; i < hi; i++) {
         const float* row = w + (long) i * n;
-        for (int b = 0; b < B; b++) {
-            const float* xb = x + (long) b * n;
-            float val = 0.0f;
-            for (int j = 0; j < n; j++) {
-                val += row[j] * xb[j];
-            }
-            xout[(long) b * d + i] = val;
+        // Consume groups from largest to smallest. Only one lane can remain.
+        int b = 0;
+        for (; b <= B - 8; b += 8)
+            dot_batch(xout + (long)b*d + i, x + (long)b*n, row, n, d, 8);
+        if (b <= B - 4) {
+            dot_batch(xout + (long)b*d + i, x + (long)b*n, row, n, d, 4);
+            b += 4;
         }
+        if (b <= B - 2) {
+            dot_batch(xout + (long)b*d + i, x + (long)b*n, row, n, d, 2);
+            b += 2;
+        }
+        if (b < B)
+            dot_batch(xout + (long)b*d + i, x + (long)b*n, row, n, d, 1);
     }
 }
 
