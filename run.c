@@ -253,6 +253,7 @@ typedef struct {
     int batch;                                  // B, shared by both kinds
     // TASK_MATMUL: W(d,n) @ X(B,n) -> XOUT(B,d)
     float *mm_xout; const float *mm_x, *mm_w; int mm_n, mm_d;
+    int mm_feat;                                // x is [n][B], write xout as [d][B]
     // TASK_ATTN: B * heads independent (sequence, head) pairs
     float *at_q, *at_att, *at_xb;
     const float *at_kc, *at_vc;
@@ -329,6 +330,34 @@ static inline void dot_batch(float *out, const float *x, const float *row,
 // The b loop sits inside the row loop on purpose: row i is pulled from DRAM
 // once and then hit in L1 for the other B-1 sequences, so the bytes moved per
 // pass are independent of B
+#ifdef __AVX512F__
+// Rows [lo,hi) with X already transposed to [n][B], B == 16 so the batch fills
+// one zmm exactly. Eight rows share each load of x, and the accumulators never
+// leave registers, so there is no horizontal reduction
+static void matmul_kernel_feat(float* xout, const float* x, const float* w,
+                               int n, int d, int lo, int hi) {
+    int i = lo;
+    for (; i + 8 <= hi; i += 8) {
+        __m512 a[8];
+        for (int u = 0; u < 8; u++) a[u] = _mm512_setzero_ps();
+        const float* r = w + (long) i * n;
+        for (int j = 0; j < n; j++) {
+            __m512 xv = _mm512_loadu_ps(x + (long) j * 16);
+            for (int u = 0; u < 8; u++)
+                a[u] = _mm512_fmadd_ps(_mm512_set1_ps(r[j + (long) u * n]), xv, a[u]);
+        }
+        for (int u = 0; u < 8; u++) _mm512_storeu_ps(xout + (long)(i + u) * 16, a[u]);
+    }
+    for (; i < hi; i++) {                       // tail rows, one at a time
+        __m512 acc = _mm512_setzero_ps();
+        const float* r = w + (long) i * n;
+        for (int j = 0; j < n; j++)
+            acc = _mm512_fmadd_ps(_mm512_set1_ps(r[j]), _mm512_loadu_ps(x + (long) j * 16), acc);
+        _mm512_storeu_ps(xout + (long) i * 16, acc);
+    }
+}
+#endif
+
 void matmul_kernel(float* xout, const float* x, const float* w,
                    int n, int d, int B, int lo, int hi) {
     // Specialize the common single-sequence shape, leaving SIMD selection to GCC
@@ -393,6 +422,12 @@ static void pool_chunk(const Task* t, int id, int n) {
     if (t->kind == TASK_MATMUL) {
         int d = t->mm_d;
         int lo = (int) ((long) d * id / n), hi = (int) ((long) d * (id + 1) / n);
+#ifdef __AVX512F__
+        if (t->mm_feat) {
+            matmul_kernel_feat(t->mm_xout, t->mm_x, t->mm_w, t->mm_n, d, lo, hi);
+            return;
+        }
+#endif
         matmul_kernel(t->mm_xout, t->mm_x, t->mm_w, t->mm_n, d, t->batch, lo, hi);
     } else {
         int total = t->batch * t->at_heads;
@@ -464,9 +499,38 @@ static void pool_dispatch(void) {
     }
 }
 
+#ifdef __AVX512F__
+// Scratch for the feature-major path, grown on demand and shared by the pool
+static float *g_xf, *g_of;
+static long g_xf_n, g_of_n;
+static void fit(float** buf, long* have, long want) {
+    if (*have >= want) return;
+    free(*buf);
+    *buf = aligned_alloc(64, (size_t) want * sizeof(float));
+    if (!*buf) { fprintf(stderr, "scratch alloc failed\n"); exit(EXIT_FAILURE); }
+    *have = want;
+}
+#endif
+
 void matmul(float* xout, float* x, float* w, int n, int d, int B) {
     pool.task.kind = TASK_MATMUL;
     pool.task.batch = B;
+    pool.task.mm_feat = 0;
+#ifdef __AVX512F__
+    if (B == 16) {
+        fit(&g_xf, &g_xf_n, (long) n * 16);
+        fit(&g_of, &g_of_n, (long) d * 16);
+        for (int j = 0; j < n; j++)
+            for (int b = 0; b < 16; b++) g_xf[(long) j * 16 + b] = x[(long) b * n + j];
+        pool.task.mm_feat = 1;
+        pool.task.mm_xout = g_of; pool.task.mm_x = g_xf; pool.task.mm_w = w;
+        pool.task.mm_n = n; pool.task.mm_d = d;
+        pool_dispatch();
+        for (int i = 0; i < d; i++)
+            for (int b = 0; b < 16; b++) xout[(long) b * d + i] = g_of[(long) i * 16 + b];
+        return;
+    }
+#endif
     pool.task.mm_xout = xout; pool.task.mm_x = x; pool.task.mm_w = w;
     pool.task.mm_n = n; pool.task.mm_d = d;
     pool_dispatch();
