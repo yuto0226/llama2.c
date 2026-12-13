@@ -1793,9 +1793,10 @@ void generate_batch(Transformer *transformer, Tokenizer *tokenizer, Sampler *sam
                 next[b] = sample(sampler, logits + (long) b * vocab);
             }
         }
-        // every sequence runs the same prompt, so under greedy decoding they
-        // must stay identical; this is the correctness check for B > 1
-        for (int b = 1; b < B; b++) if (next[b] != next[0]) diverged = 1;
+        // Only greedy decoding requires identical tokens for the shared prompt
+        if (sampler->temperature == 0.0f) {
+            for (int b = 1; b < B; b++) if (next[b] != next[0]) diverged = 1;
+        }
 
         pos++;
         if (next[0] == 1) { break; }
