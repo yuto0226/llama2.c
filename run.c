@@ -259,7 +259,7 @@ void softmax(float* x, int size) {
 
 #define POOL_MAX 256
 
-#define FEAT_GMAX 2                         // widest batch the zmm path takes, B = 16 * FEAT_GMAX
+#define FEAT_GMAX 2                         // maximum number of full ZMM vectors per feature
 
 // A projection has its own output stride, including when kv_dim differs from dim
 typedef struct {
@@ -277,7 +277,7 @@ typedef struct {
     const float *mm_x;
     const Projection *mm_proj;
     int mm_n, mm_count;
-    int mm_feat;                                // x is [n][B], output stays [B][d]
+    int mm_feat;                                // padded feature-major input, [B][d] output
     // TASK_ATTN: B * heads independent (sequence, head) pairs
     float *at_q, *at_att, *at_xb;
     KeyCache *at_kc;
@@ -357,53 +357,65 @@ static inline void dot_batch(float *out, const float *x, const float *row,
 // once and then hit in L1 for the other B-1 sequences, so the bytes moved per
 // pass are independent of B
 #ifdef __AVX512F__
-// Rows [lo,hi) with X already transposed to [n][B], B a multiple of 16 so the
-// batch fills G = B/16 zmm exactly. Eight rows share each load of x and the
-// accumulators never leave registers, so nothing is reduced horizontally.
-// Every caller passes a constant G, which is what lets GCC unroll both loops
-static inline __attribute__((always_inline)) void feat_block(
-        float* xout, const float* x, const float* w, int n, int d,
-        int lo, int hi, int G) {
-    const int B = 16 * G;
-    // xout is [B][d], so sequence 16g+lane of row i sits at (16g+lane)*d
-    __m512i off[FEAT_GMAX];
-    for (int g = 0; g < G; g++)
-        off[g] = _mm512_mullo_epi32(_mm512_set1_epi32(d),
-                     _mm512_add_epi32(_mm512_set1_epi32(16 * g),
-                         _mm512_setr_epi32(0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15)));
-    int i = lo;
-    for (; i + 8 <= hi; i += 8) {
-        __m512 a[8][FEAT_GMAX];
-        for (int u = 0; u < 8; u++)
-            for (int g = 0; g < G; g++) a[u][g] = _mm512_setzero_ps();
-        const float* r = w + (long) i * n;
-        for (int j = 0; j < n; j++) {
-            for (int g = 0; g < G; g++) {
-                __m512 xv = _mm512_loadu_ps(x + (long) j * B + 16 * g);
-                for (int u = 0; u < 8; u++)
-                    a[u][g] = _mm512_fmadd_ps(_mm512_set1_ps(r[j + (long) u * n]), xv, a[u][g]);
+// X is transposed to [n][width]. Round the batch up to eight lanes, so
+// each feature needs at most two loads. For 24 sequences those are one
+// ZMM and one YMM. Only the last scatter can have padded lanes
+static inline __attribute__((always_inline)) void feat_rows(
+        float* out, const float* x, const float* w, int n, int d,
+        int width, int rows, __m512i off, __mmask16 last) {
+    const int full = width / 16;
+    __m512 a[8][FEAT_GMAX] = {0};
+    __m256 tail[8] = {0};
+    for (int j = 0; j < n; j++) {
+        const float *p = x + (long) j * width;
+        for (int g = 0; g < full; g++) {
+            __m512 xv = _mm512_loadu_ps(p + 16 * g);
+            for (int u = 0; u < rows; u++)
+                a[u][g] = _mm512_fmadd_ps(_mm512_set1_ps(w[j + (long) u * n]), xv, a[u][g]);
+        }
+        if (width == 24) {
+            __m256 xv = _mm256_loadu_ps(p + 16 * full);
+            for (int u = 0; u < rows; u++) {
+                __m256 wb = _mm256_set1_ps(w[j + (long) u * n]);
+#ifdef __FMA__
+                tail[u] = _mm256_fmadd_ps(wb, xv, tail[u]);
+#else
+                tail[u] = _mm256_add_ps(_mm256_mul_ps(wb, xv), tail[u]);
+#endif
             }
         }
-        for (int u = 0; u < 8; u++)
-            for (int g = 0; g < G; g++) _mm512_i32scatter_ps(xout + i + u, off[g], a[u][g], 4);
     }
-    for (; i < hi; i++) {                       // tail rows, one at a time
-        __m512 acc[FEAT_GMAX];
-        for (int g = 0; g < G; g++) acc[g] = _mm512_setzero_ps();
-        const float* r = w + (long) i * n;
-        for (int j = 0; j < n; j++) {
-            __m512 wb = _mm512_set1_ps(r[j]);
-            for (int g = 0; g < G; g++)
-                acc[g] = _mm512_fmadd_ps(wb, _mm512_loadu_ps(x + (long) j * B + 16 * g), acc[g]);
+    // Output is still [B][d], with no padding between sequences
+    for (int u = 0; u < rows; u++) {
+        for (int g = 0; g < full; g++) {
+            __mmask16 mask = (g + 1) * 16 == width ? last : 0xffff;
+            _mm512_mask_i32scatter_ps(out + u + 16L * g * d, mask, off, a[u][g], 4);
         }
-        for (int g = 0; g < G; g++) _mm512_i32scatter_ps(xout + i, off[g], acc[g], 4);
+        if (width == 24)
+            _mm512_mask_i32scatter_ps(out + u + 16L * full * d, last, off,
+                                      _mm512_castps256_ps512(tail[u]), 4);
     }
+}
+
+// Both width and row count are compile-time constants in each inner loop
+static inline __attribute__((always_inline)) void feat_block(
+        float* xout, const float* x, const float* w, int n, int d,
+        int lo, int hi, int width, int B) {
+    __m512i off = _mm512_mullo_epi32(_mm512_set1_epi32(d),
+                     _mm512_setr_epi32(0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15));
+    int lanes = 1 + (B - 1) % 16;
+    __mmask16 last = (1u << lanes) - 1;
+    for (; lo + 8 <= hi; lo += 8)
+        feat_rows(xout + lo, x, w + (long) lo * n, n, d, width, 8, off, last);
+    for (; lo < hi; lo++)
+        feat_rows(xout + lo, x, w + (long) lo * n, n, d, width, 1, off, last);
 }
 
 static void matmul_kernel_feat(float* xout, const float* x, const float* w,
                                int n, int d, int B, int lo, int hi) {
-    if (B == 16)      feat_block(xout, x, w, n, d, lo, hi, 1);
-    else if (B == 32) feat_block(xout, x, w, n, d, lo, hi, 2);
+    if (B <= 16)      feat_block(xout, x, w, n, d, lo, hi, 16, B);
+    else if (B <= 24) feat_block(xout, x, w, n, d, lo, hi, 24, B);
+    else              feat_block(xout, x, w, n, d, lo, hi, 32, B);
 }
 
 // Three rows by eight sequences leave room for weights and an input
@@ -446,7 +458,7 @@ void matmul_kernel(float* xout, const float* x, const float* w,
         return;
     }
 #ifdef __AVX512F__
-    // B=16 and B=32 use the feature-major kernel upstream of this call
+    // The feature-major path handles batches 10 through 32 upstream
     // Handle full tiles here and leave remaining rows to the general kernel
     if (B >= 8 && B % 8 == 0 && n % 16 == 0) {
         for (; lo <= hi - 3; lo += 3)
@@ -676,10 +688,22 @@ static void matmul_group(const float *x, int n, int B, const Projection *proj, i
     pool.task.mm_n = n;
     pool.task.mm_feat = 0;
 #ifdef __AVX512F__
-    if (B == 16 || B == 32) {
-        fit(&g_xf, &g_xf_n, (long) n * B);
-        for (int j = 0; j < n; j++)
-            for (int b = 0; b < B; b++) g_xf[(long) j * B + b] = x[(long) b * n + j];
+    // At 8 and 9 sequences the row kernel avoids the transpose at similar or lower cost
+    if (B >= 10 && B <= 32) {
+        int width = (B + 7) & ~7;
+        // aligned_alloc needs a multiple of 64 bytes, even when n is odd
+        fit(&g_xf, &g_xf_n, ((long) n * width + 15) & ~15L);
+        // Keep the full-width transpose free of per-feature padding checks
+        if (width == B) {
+            for (int j = 0; j < n; j++)
+                for (int b = 0; b < B; b++) g_xf[(long) j * B + b] = x[(long) b * n + j];
+        } else {
+            for (int j = 0; j < n; j++) {
+                float *dst = g_xf + (long) j * width;
+                for (int b = 0; b < B; b++) dst[b] = x[(long) b * n + j];
+                for (int b = B; b < width; b++) dst[b] = 0.0f;
+            }
+        }
         pool.task.mm_feat = 1;
         x = g_xf;
     }
