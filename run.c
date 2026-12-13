@@ -56,8 +56,8 @@ typedef struct {
     float *hb; // buffer for hidden dimension in the ffn (hidden_dim,)
     float *hb2; // buffer for hidden dimension in the ffn (hidden_dim,)
     float *q; // query (dim,)
-    float *k; // key (dim,)
-    float *v; // value (dim,)
+    float *kb; // batched key  staging (B, kv_dim)
+    float *vb; // batched value staging (B, kv_dim)
     float *att; // buffer for scores/attention values (n_heads, seq_len)
     float *logits; // output logits
     // kv cache
@@ -75,21 +75,27 @@ typedef struct {
     ssize_t file_size; // size of the checkpoint file in bytes
 } Transformer;
 
+int g_batch = 1;   // set from -b before build_transformer
+
 void malloc_run_state(RunState* s, Config* p) {
-    // we calloc instead of malloc to keep valgrind happy
+    // Activations are batch-major: [B][dim]. The matmul kernel wants each
+    // sequence's vector contiguous, and so do attention and the elementwise
+    // ops, so no transpose is needed anywhere.
     int kv_dim = (p->dim * p->n_kv_heads) / p->n_heads;
-    s->x = calloc(p->dim, sizeof(float));
-    s->xb = calloc(p->dim, sizeof(float));
-    s->xb2 = calloc(p->dim, sizeof(float));
-    s->hb = calloc(p->hidden_dim, sizeof(float));
-    s->hb2 = calloc(p->hidden_dim, sizeof(float));
-    s->q = calloc(p->dim, sizeof(float));
-    s->key_cache = calloc(p->n_layers * p->seq_len * kv_dim, sizeof(float));
-    s->value_cache = calloc(p->n_layers * p->seq_len * kv_dim, sizeof(float));
-    s->att = calloc(p->n_heads * p->seq_len, sizeof(float));
-    s->logits = calloc(p->vocab_size, sizeof(float));
-    // ensure all mallocs went fine
-    if (!s->x || !s->xb || !s->xb2 || !s->hb || !s->hb2 || !s->q
+    long B = g_batch;
+    s->x   = calloc(B * p->dim, sizeof(float));
+    s->xb  = calloc(B * p->dim, sizeof(float));
+    s->xb2 = calloc(B * p->dim, sizeof(float));
+    s->hb  = calloc(B * p->hidden_dim, sizeof(float));
+    s->hb2 = calloc(B * p->hidden_dim, sizeof(float));
+    s->q   = calloc(B * p->dim, sizeof(float));
+    s->kb  = calloc(B * kv_dim, sizeof(float));
+    s->vb  = calloc(B * kv_dim, sizeof(float));
+    s->key_cache   = calloc(B * p->n_layers * p->seq_len * kv_dim, sizeof(float));
+    s->value_cache = calloc(B * p->n_layers * p->seq_len * kv_dim, sizeof(float));
+    s->att    = calloc(B * p->n_heads * p->seq_len, sizeof(float));
+    s->logits = calloc(B * p->vocab_size, sizeof(float));
+    if (!s->x || !s->xb || !s->xb2 || !s->hb || !s->hb2 || !s->q || !s->kb || !s->vb
      || !s->key_cache || !s->value_cache || !s->att || !s->logits) {
         fprintf(stderr, "malloc failed!\n");
         exit(EXIT_FAILURE);
@@ -244,11 +250,17 @@ typedef enum { TASK_MATMUL = 1, TASK_ATTN } TaskKind;
 
 typedef struct {
     TaskKind kind;
-    // TASK_MATMUL
+    int batch;                                  // B, shared by both kinds
+    // TASK_MATMUL: W(d,n) @ X(B,n) -> XOUT(B,d)
     float *mm_xout; const float *mm_x, *mm_w; int mm_n, mm_d;
-    // TASK_ATTN
-    float *at_q, *at_att, *at_xb, *at_kc, *at_vc;
-    int at_head_size, at_seq_len, at_kv_dim, at_kv_mul, at_loff, at_pos, at_heads;
+    // TASK_ATTN: B * heads independent (sequence, head) pairs
+    float *at_q, *at_att, *at_xb;
+    const float *at_kc, *at_vc;
+    int at_head_size, at_seq_len, at_kv_dim, at_kv_mul, at_pos;
+    int at_heads;                               // heads per sequence
+    int at_dim;                                 // per-sequence activation stride
+    long at_kv_seq;                             // per-sequence cache stride
+    long at_loff;                               // layer offset inside one cache
 } Task;
 
 typedef struct {
@@ -282,14 +294,14 @@ static int pool_smt_active(void) {
 static int pool_cpu_for(int id, int ncpu, int smt) {
     if (!smt) return id % ncpu;
     int nphys = ncpu / 2;
-    return (id < nphys) ? 2 * id : 2 * (id - nphys) + 1;
+    return id < nphys ? 2 * id : 2 * (id - nphys) + 1;
 }
 
 static void pool_bind(int id) {
     const char* b = getenv("POOL_BIND");
     if (b && strcmp(b, "none") == 0) return;
     int ncpu = (int) sysconf(_SC_NPROCESSORS_ONLN);
-    if (ncpu < 1) return;
+    if (ncpu <= 0) return;
     cpu_set_t set;
     CPU_ZERO(&set);
     CPU_SET(pool_cpu_for(id, ncpu, pool_smt_active()), &set);
@@ -298,43 +310,49 @@ static void pool_bind(int id) {
 
 // ---- kernel layer ----------------------------------------------------------
 
-// xout[lo..hi) = W[lo..hi) . x, with W row-major (d,n). Naive placeholder:
-// this is the function the SIMD and quantised kernels replace.
+// Rows [lo,hi) of W (d,n) against every sequence in X (B,n).
+//
+// The b loop sits inside the row loop on purpose: row i is pulled from DRAM
+// once and then hit in L1 for the other B-1 sequences, so the bytes moved per
+// pass are independent of B.
 void matmul_kernel(float* xout, const float* x, const float* w,
-                   int n, int lo, int hi) {
+                   int n, int d, int B, int lo, int hi) {
     for (int i = lo; i < hi; i++) {
         const float* row = w + (long) i * n;
-        float val = 0.0f;
-        for (int j = 0; j < n; j++) {
-            val += row[j] * x[j];
+        for (int b = 0; b < B; b++) {
+            const float* xb = x + (long) b * n;
+            float val = 0.0f;
+            for (int j = 0; j < n; j++) {
+                val += row[j] * xb[j];
+            }
+            xout[(long) b * d + i] = val;
         }
-        xout[i] = val;
     }
 }
 
+// Flat indices [lo,hi) over B * heads (sequence, head) pairs.
 static void attn_kernel(const Task* t, int lo, int hi) {
     int hs = t->at_head_size, kvd = t->at_kv_dim, kvm = t->at_kv_mul;
-    int loff = t->at_loff, pos = t->at_pos, sl = t->at_seq_len;
-    for (int h = lo; h < hi; h++) {
-        float* q = t->at_q + h * hs;
-        float* att = t->at_att + h * sl;
+    int pos = t->at_pos, sl = t->at_seq_len, H = t->at_heads;
+    for (int idx = lo; idx < hi; idx++) {
+        int b = idx / H, h = idx % H;
+        float* q   = t->at_q   + (long) b * t->at_dim + h * hs;
+        float* att = t->at_att + ((long) b * H + h) * sl;
+        const float* kc = t->at_kc + (long) b * t->at_kv_seq + t->at_loff;
+        const float* vc = t->at_vc + (long) b * t->at_kv_seq + t->at_loff;
         for (int s = 0; s <= pos; s++) {
-            const float* k = t->at_kc + loff + s * kvd + (h / kvm) * hs;
+            const float* k = kc + (long) s * kvd + (h / kvm) * hs;
             float score = 0.0f;
-            for (int i = 0; i < hs; i++) {
-                score += q[i] * k[i];
-            }
+            for (int i = 0; i < hs; i++) score += q[i] * k[i];
             att[s] = score / sqrtf(hs);
         }
         softmax(att, pos + 1);
-        float* xb = t->at_xb + h * hs;
+        float* xb = t->at_xb + (long) b * t->at_dim + h * hs;
         memset(xb, 0, hs * sizeof(float));
         for (int s = 0; s <= pos; s++) {
-            const float* v = t->at_vc + loff + s * kvd + (h / kvm) * hs;
+            const float* v = vc + (long) s * kvd + (h / kvm) * hs;
             float a = att[s];
-            for (int i = 0; i < hs; i++) {
-                xb[i] += a * v[i];
-            }
+            for (int i = 0; i < hs; i++) xb[i] += a * v[i];
         }
     }
 }
@@ -344,11 +362,11 @@ static void attn_kernel(const Task* t, int lo, int hi) {
 static void pool_chunk(const Task* t, int id, int n) {
     if (t->kind == TASK_MATMUL) {
         int d = t->mm_d;
-        int lo = (int)((long) d * id / n), hi = (int)((long) d * (id + 1) / n);
-        matmul_kernel(t->mm_xout, t->mm_x, t->mm_w, t->mm_n, lo, hi);
+        int lo = (int) ((long) d * id / n), hi = (int) ((long) d * (id + 1) / n);
+        matmul_kernel(t->mm_xout, t->mm_x, t->mm_w, t->mm_n, d, t->batch, lo, hi);
     } else {
-        int H = t->at_heads;
-        int lo = (int)((long) H * id / n), hi = (int)((long) H * (id + 1) / n);
+        int total = t->batch * t->at_heads;
+        int lo = (int) ((long) total * id / n), hi = (int) ((long) total * (id + 1) / n);
         attn_kernel(t, lo, hi);
     }
 }
@@ -375,16 +393,14 @@ static void* pool_worker(void* arg) {
         pool_chunk(&pool.task, id, pool.nthreads);
         atomic_fetch_add_explicit(&pool.done, 1, memory_order_release);
     }
+    return NULL;
 }
 
 static void pool_init(void) {
-    int n = 0;
+    int ncpu = (int) sysconf(_SC_NPROCESSORS_ONLN);
+    int n = pool_smt_active() && ncpu > 1 ? ncpu / 2 : ncpu;   // physical cores
     const char* e = getenv("POOL_THREADS");
     if (e) n = atoi(e);
-    if (n <= 0) {
-        int ncpu = (int) sysconf(_SC_NPROCESSORS_ONLN);
-        n = pool_smt_active() ? ncpu / 2 : ncpu;
-    }
     if (n < 1) n = 1;
     if (n > POOL_MAX) n = POOL_MAX;
     pool.nthreads = n;
@@ -418,124 +434,113 @@ static void pool_dispatch(void) {
     }
 }
 
-void matmul(float* xout, float* x, float* w, int n, int d) {
+void matmul(float* xout, float* x, float* w, int n, int d, int B) {
     pool.task.kind = TASK_MATMUL;
-    pool.task.mm_xout = xout;
-    pool.task.mm_x = x;
-    pool.task.mm_w = w;
-    pool.task.mm_n = n;
-    pool.task.mm_d = d;
+    pool.task.batch = B;
+    pool.task.mm_xout = xout; pool.task.mm_x = x; pool.task.mm_w = w;
+    pool.task.mm_n = n; pool.task.mm_d = d;
     pool_dispatch();
 }
 
+float* forward_batch(Transformer* transformer, int* tokens, int pos, int B) {
 
-float* forward(Transformer* transformer, int token, int pos) {
-
-    // a few convenience variables
     Config* p = &transformer->config;
     TransformerWeights* w = &transformer->weights;
     RunState* s = &transformer->state;
-    float *x = s->x;
     int dim = p->dim;
     int kv_dim = (p->dim * p->n_kv_heads) / p->n_heads;
-    int kv_mul = p->n_heads / p->n_kv_heads; // integer multiplier of the kv sharing in multiquery
-    int hidden_dim =  p->hidden_dim;
+    int kv_mul = p->n_heads / p->n_kv_heads;
+    int hidden_dim = p->hidden_dim;
     int head_size = dim / p->n_heads;
+    long kv_seq = (long) p->n_layers * p->seq_len * kv_dim;   // per-sequence cache
 
-    // copy the token embedding into x
-    float* content_row = w->token_embedding_table + token * dim;
-    memcpy(x, content_row, dim*sizeof(*x));
+    for (int b = 0; b < B; b++) {
+        memcpy(s->x + (long) b * dim,
+               w->token_embedding_table + (long) tokens[b] * dim, dim * sizeof(float));
+    }
 
-    // forward all the layers
-    for(unsigned long long l = 0; l < p->n_layers; l++) {
+    for (unsigned long long l = 0; l < p->n_layers; l++) {
 
-        // attention rmsnorm
-        rmsnorm(s->xb, x, w->rms_att_weight + l*dim, dim);
+        for (int b = 0; b < B; b++) {
+            rmsnorm(s->xb + (long) b * dim, s->x + (long) b * dim,
+                    w->rms_att_weight + l * dim, dim);
+        }
 
-        // key and value point to the kv cache
-        int loff = l * p->seq_len * kv_dim; // kv cache layer offset for convenience
-        s->k = s->key_cache + loff + pos * kv_dim;
-        s->v = s->value_cache + loff + pos * kv_dim;
+        // q, k, v for every sequence at once; k and v land in staging buffers
+        // and are then copied into each sequence's cache slot for this pos.
+        matmul(s->q,  s->xb, w->wq + l * dim * dim,    dim, dim,    B);
+        matmul(s->kb, s->xb, w->wk + l * dim * kv_dim, dim, kv_dim, B);
+        matmul(s->vb, s->xb, w->wv + l * dim * kv_dim, dim, kv_dim, B);
 
-        // qkv matmuls for this position
-        matmul(s->q, s->xb, w->wq + l*dim*dim, dim, dim);
-        matmul(s->k, s->xb, w->wk + l*dim*kv_dim, dim, kv_dim);
-        matmul(s->v, s->xb, w->wv + l*dim*kv_dim, dim, kv_dim);
+        long loff = (long) l * p->seq_len * kv_dim;
+        for (int b = 0; b < B; b++) {
+            memcpy(s->key_cache   + (long) b * kv_seq + loff + (long) pos * kv_dim,
+                   s->kb + (long) b * kv_dim, kv_dim * sizeof(float));
+            memcpy(s->value_cache + (long) b * kv_seq + loff + (long) pos * kv_dim,
+                   s->vb + (long) b * kv_dim, kv_dim * sizeof(float));
+        }
 
-        // RoPE relative positional encoding: complex-valued rotate q and k in each head
-        for (int i = 0; i < dim; i+=2) {
-            int head_dim = i % head_size;
-            float freq = 1.0f / powf(10000.0f, head_dim / (float)head_size);
-            float val = pos * freq;
-            float fcr = cosf(val);
-            float fci = sinf(val);
-            int rotn = i < kv_dim ? 2 : 1; // how many vectors? 2 = q & k, 1 = q only
-            for (int v = 0; v < rotn; v++) {
-                float* vec = v == 0 ? s->q : s->k; // the vector to rotate (query or key)
-                float v0 = vec[i];
-                float v1 = vec[i+1];
-                vec[i]   = v0 * fcr - v1 * fci;
-                vec[i+1] = v0 * fci + v1 * fcr;
+        // RoPE on q, and on the k just written into the cache
+        for (int b = 0; b < B; b++) {
+            float* qb = s->q + (long) b * dim;
+            float* kc = s->key_cache + (long) b * kv_seq + loff + (long) pos * kv_dim;
+            for (int i = 0; i < dim; i += 2) {
+                int head_dim = i % head_size;
+                float freq = 1.0f / powf(10000.0f, head_dim / (float) head_size);
+                float val = pos * freq;
+                float fcr = cosf(val), fci = sinf(val);
+                int rotn = i < kv_dim ? 2 : 1;
+                for (int v = 0; v < rotn; v++) {
+                    float* vec = v == 0 ? qb : kc;
+                    int idx = v == 0 ? i : i;
+                    float v0 = vec[idx], v1 = vec[idx + 1];
+                    vec[idx]     = v0 * fcr - v1 * fci;
+                    vec[idx + 1] = v0 * fci + v1 * fcr;
+                }
             }
         }
 
-        // multihead attention, over all heads, on the thread pool
+        // attention: every (sequence, head) pair is independent
         pool.task.kind = TASK_ATTN;
-        pool.task.at_q = s->q;
-        pool.task.at_att = s->att;
-        pool.task.at_xb = s->xb;
-        pool.task.at_kc = s->key_cache;
-        pool.task.at_vc = s->value_cache;
-        pool.task.at_head_size = head_size;
-        pool.task.at_seq_len = p->seq_len;
-        pool.task.at_kv_dim = kv_dim;
-        pool.task.at_kv_mul = kv_mul;
-        pool.task.at_loff = loff;
-        pool.task.at_pos = pos;
-        pool.task.at_heads = p->n_heads;
+        pool.task.batch = B;
+        pool.task.at_q = s->q;  pool.task.at_att = s->att;  pool.task.at_xb = s->xb;
+        pool.task.at_kc = s->key_cache;  pool.task.at_vc = s->value_cache;
+        pool.task.at_head_size = head_size;  pool.task.at_seq_len = p->seq_len;
+        pool.task.at_kv_dim = kv_dim;  pool.task.at_kv_mul = kv_mul;
+        pool.task.at_pos = pos;  pool.task.at_heads = p->n_heads;
+        pool.task.at_dim = dim;  pool.task.at_kv_seq = kv_seq;  pool.task.at_loff = loff;
         pool_dispatch();
 
-        // final matmul to get the output of the attention
-        matmul(s->xb2, s->xb, w->wo + l*dim*dim, dim, dim);
+        matmul(s->xb2, s->xb, w->wo + l * dim * dim, dim, dim, B);
+        for (long i = 0; i < (long) B * dim; i++) s->x[i] += s->xb2[i];
 
-        // residual connection back into x
-        for (int i = 0; i < dim; i++) {
-            x[i] += s->xb2[i];
+        for (int b = 0; b < B; b++) {
+            rmsnorm(s->xb + (long) b * dim, s->x + (long) b * dim,
+                    w->rms_ffn_weight + l * dim, dim);
         }
 
-        // ffn rmsnorm
-        rmsnorm(s->xb, x, w->rms_ffn_weight + l*dim, dim);
-
-        // Now for FFN in PyTorch we have: self.w2(F.silu(self.w1(x)) * self.w3(x))
-        // first calculate self.w1(x) and self.w3(x)
-        matmul(s->hb, s->xb, w->w1 + l*dim*hidden_dim, dim, hidden_dim);
-        matmul(s->hb2, s->xb, w->w3 + l*dim*hidden_dim, dim, hidden_dim);
-
-        // SwiGLU non-linearity
-        for (int i = 0; i < hidden_dim; i++) {
+        matmul(s->hb,  s->xb, w->w1 + l * dim * hidden_dim, dim, hidden_dim, B);
+        matmul(s->hb2, s->xb, w->w3 + l * dim * hidden_dim, dim, hidden_dim, B);
+        for (long i = 0; i < (long) B * hidden_dim; i++) {
             float val = s->hb[i];
-            // silu(x)=x*σ(x), where σ(x) is the logistic sigmoid
-            val *= (1.0f / (1.0f + expf(-val)));
-            // elementwise multiply with w3(x)
-            val *= s->hb2[i];
-            s->hb[i] = val;
+            val *= (1.0f / (1.0f + expf(-val)));      // SwiGLU
+            s->hb[i] = val * s->hb2[i];
         }
-
-        // final matmul to get the output of the ffn
-        matmul(s->xb, s->hb, w->w2 + l*dim*hidden_dim, hidden_dim, dim);
-
-        // residual connection
-        for (int i = 0; i < dim; i++) {
-            x[i] += s->xb[i];
-        }
+        matmul(s->xb, s->hb, w->w2 + l * dim * hidden_dim, hidden_dim, dim, B);
+        for (long i = 0; i < (long) B * dim; i++) s->x[i] += s->xb[i];
     }
 
-    // final rmsnorm
-    rmsnorm(x, x, w->rms_final_weight, dim);
-
-    // classifier into logits
-    matmul(s->logits, x, w->wcls, p->dim, p->vocab_size);
+    for (int b = 0; b < B; b++) {
+        rmsnorm(s->x + (long) b * dim, s->x + (long) b * dim, w->rms_final_weight, dim);
+    }
+    matmul(s->logits, s->x, w->wcls, dim, p->vocab_size, B);
     return s->logits;
+}
+
+// single-sequence path, kept so chat() and the tests still work
+float* forward(Transformer* transformer, int token, int pos) {
+    int t = token;
+    return forward_batch(transformer, &t, pos, 1);
 }
 
 // ----------------------------------------------------------------------------
@@ -976,6 +981,64 @@ void read_stdin(const char* guide, char* buffer, size_t bufsize) {
 // python reference and that seemed ok, but this was not thoroughly tested and
 // is not safely implemented, it's more a proof of concept atm.
 
+void generate_batch(Transformer *transformer, Tokenizer *tokenizer, Sampler *sampler,
+                    char *prompt, int steps, int B) {
+    char *empty_prompt = "";
+    if (prompt == NULL) { prompt = empty_prompt; }
+
+    int num_prompt_tokens = 0;
+    int* prompt_tokens = (int*)malloc((strlen(prompt)+3) * sizeof(int));
+    encode(tokenizer, prompt, 1, 0, prompt_tokens, &num_prompt_tokens);
+    if (num_prompt_tokens < 1) {
+        fprintf(stderr, "something is wrong, expected at least 1 prompt token\n");
+        exit(EXIT_FAILURE);
+    }
+
+    int vocab = transformer->config.vocab_size;
+    int* token = (int*)malloc(B * sizeof(int));
+    int* next  = (int*)malloc(B * sizeof(int));
+    for (int b = 0; b < B; b++) token[b] = prompt_tokens[0];
+
+    long start = 0;
+    int pos = 0;
+    int diverged = 0;
+    while (pos < steps) {
+        float* logits = forward_batch(transformer, token, pos, B);
+
+        for (int b = 0; b < B; b++) {
+            if (pos < num_prompt_tokens - 1) {
+                next[b] = prompt_tokens[pos + 1];
+            } else {
+                next[b] = sample(sampler, logits + (long) b * vocab);
+            }
+        }
+        // every sequence runs the same prompt, so under greedy decoding they
+        // must stay identical; this is the correctness check for B > 1
+        for (int b = 1; b < B; b++) if (next[b] != next[0]) diverged = 1;
+
+        pos++;
+        if (next[0] == 1) { break; }
+
+        char* piece = decode(tokenizer, token[0], next[0]);
+        safe_printf(piece);
+        fflush(stdout);
+        for (int b = 0; b < B; b++) token[b] = next[b];
+
+        if (start == 0) { start = time_in_ms(); }
+    }
+    printf("\n");
+
+    if (pos > 1) {
+        long end = time_in_ms();
+        double secs = (end - start) / 1000.0;
+        fprintf(stderr, "achieved tok/s: %f\n", (pos - 1) / secs);
+        fprintf(stderr, "batch=%d aggregate tok/s: %f\n", B, B * (pos - 1) / secs);
+    }
+    if (diverged) fprintf(stderr, "WARNING: sequences diverged, batching is wrong\n");
+
+    free(prompt_tokens); free(token); free(next);
+}
+
 void chat(Transformer *transformer, Tokenizer *tokenizer, Sampler *sampler,
           char *cli_user_prompt, char *cli_system_prompt, int steps) {
 
@@ -1067,6 +1130,7 @@ void chat(Transformer *transformer, Tokenizer *tokenizer, Sampler *sampler,
 
 void error_usage() {
     fprintf(stderr, "Usage:   run <checkpoint> [options]\n");
+    fprintf(stderr, "  -b <int> batch size, sequences decoded in lockstep, default 1\n");
     fprintf(stderr, "Example: run model.bin -n 256 -i \"Once upon a time\"\n");
     fprintf(stderr, "Options:\n");
     fprintf(stderr, "  -t <float>  temperature in [0,inf], default 1.0\n");
@@ -1106,6 +1170,7 @@ int main(int argc, char *argv[]) {
         else if (argv[i][1] == 's') { rng_seed = atoi(argv[i + 1]); }
         else if (argv[i][1] == 'n') { steps = atoi(argv[i + 1]); }
         else if (argv[i][1] == 'i') { prompt = argv[i + 1]; }
+        else if (argv[i][1] == 'b') { g_batch = atoi(argv[i + 1]); }
         else if (argv[i][1] == 'z') { tokenizer_path = argv[i + 1]; }
         else if (argv[i][1] == 'm') { mode = argv[i + 1]; }
         else if (argv[i][1] == 'y') { system_prompt = argv[i + 1]; }
@@ -1133,7 +1198,7 @@ int main(int argc, char *argv[]) {
 
     // run!
     if (strcmp(mode, "generate") == 0) {
-        generate(&transformer, &tokenizer, &sampler, prompt, steps);
+        generate_batch(&transformer, &tokenizer, &sampler, prompt, steps, g_batch);
     } else if (strcmp(mode, "chat") == 0) {
         chat(&transformer, &tokenizer, &sampler, prompt, system_prompt, steps);
     } else {
