@@ -1,0 +1,15 @@
+# credentials
+.env
+
+# models (fetch with bench/setup.sh)
+*.bin
+
+# build artifacts: extensionless binaries only, never sources
+run
+runq
+run_*
+!run_*.c
+!run_*.cu
+!run_*.h
+*.o
+build/
