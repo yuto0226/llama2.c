@@ -60,9 +60,10 @@ typedef struct {
     float *vb; // batched value staging (B, kv_dim)
     float *att; // buffer for scores/attention values (n_heads, seq_len)
     float *logits; // output logits
-    // kv cache
-    float* key_cache;   // (layer, seq_len, dim)
-    float* value_cache; // (layer, seq_len, dim)
+    // Each KV head reads consecutive positions during attention
+    // [batch][layer][kv_head][position][head_size]
+    float* key_cache;
+    float* value_cache;
 } RunState;
 
 typedef struct {
@@ -267,7 +268,8 @@ typedef struct {
     int mm_feat;                                // x is [n][B], output stays [B][d]
     // TASK_ATTN: B * heads independent (sequence, head) pairs
     float *at_q, *at_att, *at_xb;
-    const float *at_kc, *at_vc;
+    float *at_kc, *at_vc;
+    const float *at_kb, *at_vb;
     int at_head_size, at_seq_len, at_kv_dim, at_kv_mul, at_pos;
     int at_heads;                               // heads per sequence
     int at_dim;                                 // per-sequence activation stride
@@ -461,16 +463,23 @@ void matmul_kernel(float* xout, const float* x, const float* w,
 
 // Flat indices [lo,hi) over B * heads (sequence, head) pairs
 static void attn_kernel(const Task* t, int lo, int hi) {
-    int hs = t->at_head_size, kvd = t->at_kv_dim, kvm = t->at_kv_mul;
+    int hs = t->at_head_size, kvm = t->at_kv_mul;
     int pos = t->at_pos, sl = t->at_seq_len, H = t->at_heads;
     for (int idx = lo; idx < hi; idx++) {
         int b = idx / H, h = idx % H;
         float* q   = t->at_q   + (long) b * t->at_dim + h * hs;
         float* att = t->at_att + ((long) b * H + h) * sl;
-        const float* kc = t->at_kc + (long) b * t->at_kv_seq + t->at_loff;
-        const float* vc = t->at_vc + (long) b * t->at_kv_seq + t->at_loff;
+        long off = (long) b * t->at_kv_seq + t->at_loff + (long) (h / kvm) * sl * hs;
+        float* kc = t->at_kc + off;
+        float* vc = t->at_vc + off;
+        // A worker owns all queries sharing this KV head
+        if (h % kvm == 0) {
+            long src = (long) b * t->at_kv_dim + (h / kvm) * hs;
+            memcpy(kc + (long) pos * hs, t->at_kb + src, hs * sizeof(float));
+            memcpy(vc + (long) pos * hs, t->at_vb + src, hs * sizeof(float));
+        }
         for (int s = 0; s <= pos; s++) {
-            const float* k = kc + (long) s * kvd + (h / kvm) * hs;
+            const float* k = kc + (long) s * hs;
             float score = 0.0f;
             for (int i = 0; i < hs; i++) score += q[i] * k[i];
             att[s] = score / sqrtf(hs);
@@ -479,7 +488,7 @@ static void attn_kernel(const Task* t, int lo, int hi) {
         float* xb = t->at_xb + (long) b * t->at_dim + h * hs;
         memset(xb, 0, hs * sizeof(float));
         for (int s = 0; s <= pos; s++) {
-            const float* v = vc + (long) s * kvd + (h / kvm) * hs;
+            const float* v = vc + (long) s * hs;
             float a = att[s];
             for (int i = 0; i < hs; i++) xb[i] += a * v[i];
         }
@@ -504,9 +513,11 @@ static void pool_chunk(const Task* t, int id, int n) {
             matmul_kernel(p->out, t->mm_x, p->w, t->mm_n, d, t->batch, lo, hi);
         }
     } else {
-        int total = t->batch * t->at_heads;
+        // Never split the queries that consume the same cache entry
+        int group = t->at_kv_mul;
+        int total = t->batch * (t->at_heads / group);
         int lo = (int) ((long) total * id / n), hi = (int) ((long) total * (id + 1) / n);
-        attn_kernel(t, lo, hi);
+        attn_kernel(t, lo * group, hi * group);
     }
 }
 
@@ -638,7 +649,7 @@ float* forward_batch(Transformer* transformer, int* tokens, int pos, int B) {
         }
 
         // q, k, v for every sequence at once; k and v land in staging buffers
-        // and are then copied into each sequence's cache slot for this pos
+        // until RoPE has rotated the keys for this position
         const Projection qkv[] = {
             {s->q,  w->wq + l * dim * dim,    dim},
             {s->kb, w->wk + l * dim * kv_dim, kv_dim},
@@ -647,14 +658,8 @@ float* forward_batch(Transformer* transformer, int* tokens, int pos, int B) {
         matmul_group(s->xb, dim, B, qkv, 3);
 
         long loff = (long) l * p->seq_len * kv_dim;
-        for (int b = 0; b < B; b++) {
-            memcpy(s->key_cache   + (long) b * kv_seq + loff + (long) pos * kv_dim,
-                   s->kb + (long) b * kv_dim, kv_dim * sizeof(float));
-            memcpy(s->value_cache + (long) b * kv_seq + loff + (long) pos * kv_dim,
-                   s->vb + (long) b * kv_dim, kv_dim * sizeof(float));
-        }
 
-        // RoPE on q, and on the k just written into the cache. The angle
+        // Rotate q and the staged keys before writing the cache. The angle
         // depends only on pos and i % head_size, so there are head_size/2 of them
         int nang = head_size / 2;
         float fcr[nang], fci[nang];
@@ -666,7 +671,7 @@ float* forward_batch(Transformer* transformer, int* tokens, int pos, int B) {
         }
         for (int b = 0; b < B; b++) {
             float* qb = s->q + (long) b * dim;
-            float* kc = s->key_cache + (long) b * kv_seq + loff + (long) pos * kv_dim;
+            float* kc = s->kb + (long) b * kv_dim;
             for (int i = 0; i < dim; i += 2) {
                 int a = (i % head_size) / 2;
                 int rotn = i < kv_dim ? 2 : 1;
@@ -679,11 +684,12 @@ float* forward_batch(Transformer* transformer, int* tokens, int pos, int B) {
             }
         }
 
-        // attention: every (sequence, head) pair is independent
+        // Assign each KV head and all its queries to one worker
         pool.task.kind = TASK_ATTN;
         pool.task.batch = B;
         pool.task.at_q = s->q;  pool.task.at_att = s->att;  pool.task.at_xb = s->xb;
         pool.task.at_kc = s->key_cache;  pool.task.at_vc = s->value_cache;
+        pool.task.at_kb = s->kb;         pool.task.at_vb = s->vb;
         pool.task.at_head_size = head_size;  pool.task.at_seq_len = p->seq_len;
         pool.task.at_kv_dim = kv_dim;  pool.task.at_kv_mul = kv_mul;
         pool.task.at_pos = pos;  pool.task.at_heads = p->n_heads;
