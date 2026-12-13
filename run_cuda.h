@@ -18,6 +18,8 @@ void gpu_argmax(int *ids, const float *logits, int vocab, int batch);
 void gpu_embed(float *x, const float *table, const int *tokens, int dim, int batch);
 void gpu_rmsnorm(float *out, const float *x, const float *weights, int dim, int batch);
 void gpu_matmul(float *out, const float *x, const float *weights, int n, int rows, int batch);
+void gpu_qkv(float *q, float *k, float *v, const float *x, const float *wq,
+             const float *wk, const float *wv, int dim, int kv_dim, int batch);
 void gpu_rope_cache(float *q, const float *k, const float *v, float *keys, float *values,
                     int dim, int kv_dim, int head_size, int seq_len, size_t cache_stride,
                     int pos, int batch);

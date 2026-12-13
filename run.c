@@ -550,9 +550,8 @@ static void forward_device(Transformer *transformer, int *tokens, int pos, int B
         float *keys = s->key_cache + l * layer_size;
         float *values = s->value_cache + l * layer_size;
         gpu_rmsnorm(s->xb, s->x, w->rms_att_weight + l * dim, dim, B);
-        gpu_matmul(s->q, s->xb, w->wq + l * dim * dim, dim, dim, B);
-        gpu_matmul(s->kb, s->xb, w->wk + l * kv * dim, dim, kv, B);
-        gpu_matmul(s->vb, s->xb, w->wv + l * kv * dim, dim, kv, B);
+        gpu_qkv(s->q, s->kb, s->vb, s->xb, w->wq + l * dim * dim,
+                w->wk + l * kv * dim, w->wv + l * kv * dim, dim, kv, B);
         gpu_rope_cache(s->q, s->kb, s->vb, keys, values, dim, kv, hs, p->seq_len, stride, pos, B);
         gpu_attention(s->xb, s->att, s->q, keys, values, p->n_heads, p->n_kv_heads,
                       hs, p->seq_len, stride, pos, B);

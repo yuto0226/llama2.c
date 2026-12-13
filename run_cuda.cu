@@ -127,9 +127,35 @@ __global__ void rmsnorm(float *out, const float *x, const float *weight, int dim
         out[base + j] = weight[j] * (x[base + j] * scale);
 }
 
+struct Projection {
+    float *out;
+    const float *w;
+    int rows;
+};
+
+struct QKV {
+    Projection q, k, v;
+};
+
+__device__ Projection select_projection(Projection p, int &row) {
+    return p;
+}
+
+// Treat Q, K and V as consecutive row ranges without packing the weights.
+// Each range has its own output stride, including for grouped KV heads.
+__device__ Projection select_projection(QKV p, int &row) {
+    if (row < p.q.rows) return p.q;
+    row -= p.q.rows;
+    if (row < p.k.rows) return p.k;
+    row -= p.k.rows;
+    return p.v;
+}
+
 // One warp per output for a single sequence or an incomplete tile.
-__global__ void matvec(float *out, const float *x, const float *w, int n, int rows) {
+template<typename Op>
+__global__ void matvec(Op op, const float *x, int n) {
     int row = blockIdx.x * warps + threadIdx.x / lanes;
+    auto [out, w, rows] = select_projection(op, row);
     if (row >= rows) return;
     int lane = threadIdx.x % lanes;
     const float *a = x + (size_t)blockIdx.y * n;
@@ -145,11 +171,12 @@ constexpr int tile_rows = 2;
 // The block loads each weight once for a tile of sequences. Each warp
 // computes several dot products in parallel, preserving matvec's order
 // of FP32 operations within each lane and across the warp.
-template<int seq_per_warp>
-__global__ void matmul_tiled(float *out, const float *x, const float *w, int n, int rows) {
+template<int seq_per_warp, typename Op>
+__global__ void matmul_tiled(Op op, const float *x, int n) {
     __shared__ float tile[tile_rows][threads];
     int t = threadIdx.x, lane = t % lanes;
     int row = blockIdx.x * tile_rows;
+    auto [out, w, rows] = select_projection(op, row);
     int first = (blockIdx.y * warps + t / lanes) * seq_per_warp;
     float sums[seq_per_warp][tile_rows] = {};
 
@@ -181,10 +208,25 @@ __global__ void matmul_tiled(float *out, const float *x, const float *w, int n, 
     }
 }
 
-template<int seq_per_warp>
-void launch_tiled(float *out, const float *x, const float *w, int n, int rows, int batch) {
+template<int seq_per_warp, typename Op>
+void launch_tiled(Op op, const float *x, int n, int rows, int batch) {
     dim3 grid(rows / tile_rows, batch / (warps * seq_per_warp));
-    matmul_tiled<seq_per_warp><<<grid, threads>>>(out, x, w, n, rows);
+    matmul_tiled<seq_per_warp><<<grid, threads>>>(op, x, n);
+}
+
+template<typename Op>
+void project(Op op, const float *x, int n, int rows, int batch, bool aligned) {
+    // Only use tiles that lie entirely inside one projection.
+    if (n % threads != 0 || !aligned || batch % warps != 0) {
+        matvec<<<dim3(blocks(rows, warps), batch), threads>>>(op, x, n);
+    } else if (batch >= 32 && batch % (4 * warps) == 0) {
+        launch_tiled<4>(op, x, n, rows, batch);
+    } else if (batch % (2 * warps) == 0) {
+        launch_tiled<2>(op, x, n, rows, batch);
+    } else {
+        launch_tiled<1>(op, x, n, rows, batch);
+    }
+    CUDA(cudaGetLastError());
 }
 
 __global__ void rope_cache(float *q, const float *k, const float *v, float *keys, float *values,
@@ -289,18 +331,13 @@ void gpu_rmsnorm(float *out, const float *x, const float *weights, int dim, int 
 }
 
 void gpu_matmul(float *out, const float *x, const float *weights, int n, int rows, int batch) {
-    // Use only complete tiles so every warp participates in both barriers.
-    // At smaller batches, keep more blocks in flight by limiting reuse.
-    if (n % threads != 0 || rows % tile_rows != 0 || batch % warps != 0) {
-        matvec<<<dim3(blocks(rows, warps), batch), threads>>>(out, x, weights, n, rows);
-    } else if (batch >= 32 && batch % (4 * warps) == 0) {
-        launch_tiled<4>(out, x, weights, n, rows, batch);
-    } else if (batch % (2 * warps) == 0) {
-        launch_tiled<2>(out, x, weights, n, rows, batch);
-    } else {
-        launch_tiled<1>(out, x, weights, n, rows, batch);
-    }
-    CUDA(cudaGetLastError());
+    project(Projection{out, weights, rows}, x, n, rows, batch, rows % tile_rows == 0);
+}
+
+void gpu_qkv(float *q, float *k, float *v, const float *x, const float *wq,
+             const float *wk, const float *wv, int dim, int kv_dim, int batch) {
+    QKV op = {{q, wq, dim}, {k, wk, kv_dim}, {v, wv, kv_dim}};
+    project(op, x, dim, dim + 2 * kv_dim, batch, dim % tile_rows == 0 && kv_dim % tile_rows == 0);
 }
 
 void gpu_rope_cache(float *q, const float *k, const float *v, float *keys, float *values,
