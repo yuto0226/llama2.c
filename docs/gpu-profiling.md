@@ -17,7 +17,7 @@ The CPU work after 12/13 includes persistent thread pool (`6815b30`), batched de
 
 ## Run
 
-On a CUDA node with `nvcc`, `nsys`, a checkpoint and Python 3:
+On a CUDA node with `nvcc`, `nsys`, a checkpoint and Python 3, install `matplotlib` for plots (`python3 -m pip install matplotlib`):
 
 ```bash
 python3 bench/gpu_profile.py --stage weight_sharing --model stories110M.bin --arch sm_120 --batch 1 4 8 16 32 --steps 128 --reps 5 --nsys
@@ -25,6 +25,7 @@ python3 bench/gpu_plot.py build/gpu_profiles/weight_sharing --out build/gpu_prof
 ```
 
 Results are under `build/gpu_profiles/<stage>/`. `runs.csv` contains uninstrumented paired measurements. `*.nsys-rep` and `*.cuda_gpu_kern_sum.csv`, `*.cuda_gpu_mem_time_sum.csv`, `*.cuda_gpu_mem_size_sum.csv`, `*.cuda_api_sum.csv` contain timeline and grouped CUDA statistics. Inspect each report in Nsight Systems for per-step gaps; summary CSVs cover the entire process including initialization. Do not treat them as decode-only totals.
+The plotting script writes aggregate throughput and wall-time curves plus one kernel-family time chart per batch when Nsight Systems CSVs exist. It also prints the median throughput change for each stage. Greedy stdout is hashed and each paired run must match before throughput is accepted.
 
 For a representative kernel, add `--ncu-kernel 'matmul_tiled|matvec'` (requires `ncu`). This captures one matching launch per side and batch in a separate run; choose a specific kernel name for controlled comparison. Inspect Speed Of Light, Memory Workload Analysis, Launch Statistics, Occupancy, Warp State Statistics, shared-memory conflicts and register count. Nsight Compute instrumentation changes runtime, so use `runs.csv` for speed comparisons.
 

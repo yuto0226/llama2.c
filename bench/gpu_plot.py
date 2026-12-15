@@ -54,7 +54,10 @@ def main():
         with (directory / 'runs.csv').open(newline='') as f:
             rows.extend(csv.DictReader(f))
     if not rows: p.error('No run data')
-    import matplotlib.pyplot as plt
+    try:
+        import matplotlib.pyplot as plt
+    except ImportError as exc:
+        raise SystemExit('Plotting requires matplotlib: python3 -m pip install matplotlib') from exc
     fig, axes = plt.subplots(1, 2, figsize=(13, 5))
     for ax, metric, ylabel in zip(axes, ('tok_s', 'wall_ms'), ('Aggregate tok/s', 'CLI wall time (ms)')):
         values = medians(rows, metric)

@@ -2,6 +2,7 @@
 """Build historical CUDA commits and record paired decoding/profile runs."""
 import argparse
 import csv
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -17,8 +18,8 @@ RATE = re.compile(r'aggregate tok/s:\s*([0-9.]+)|achieved tok/s:\s*([0-9.]+)')
 
 
 def run(cmd, *, cwd=None, stdout=None):
-    return subprocess.run(cmd, cwd=cwd, stdout=stdout, stderr=subprocess.PIPE,
-                          text=stdout is None, check=True)
+    return subprocess.run(cmd, cwd=cwd, stdout=subprocess.PIPE if stdout is None else stdout,
+                          stderr=subprocess.PIPE, text=True, check=True)
 
 
 def require(tool):
@@ -56,7 +57,8 @@ def decode(binary, model, batch, steps, seed, log):
     matches = RATE.findall(proc.stderr)
     if not matches:
         raise RuntimeError(f'No tok/s in {binary.name} output: {proc.stderr[-1000:]}')
-    return float(next(v for v in matches[-1] if v)), wall_ms
+    digest = hashlib.sha256(log.read_bytes()).hexdigest()
+    return float(next(v for v in matches[-1] if v)), wall_ms, digest
 
 
 def profile_nsys(binary, model, batch, steps, seed, outdir, label):
@@ -127,10 +129,13 @@ def main():
                 for side in (('before', 'after') if rep % 2 == 0 else ('after', 'before')):
                     sha, binary = builds[side]
                     label = f'b{batch}_r{rep}_{side}'
-                    rate, wall_ms = decode(binary, model, batch, args.steps, args.seed,
-                                           out / f'{label}.stdout.txt')
+                    rate, wall_ms, digest = decode(binary, model, batch, args.steps, args.seed,
+                                                   out / f'{label}.stdout.txt')
                     rows.append(dict(stage=args.stage, side=side, sha=sha, batch=batch,
-                                     rep=rep, tok_s=rate, wall_ms=round(wall_ms, 3)))
+                                     rep=rep, tok_s=rate, wall_ms=round(wall_ms, 3),
+                                     stdout_sha256=digest))
+                if rows[-1]['stdout_sha256'] != rows[-2]['stdout_sha256']:
+                    raise RuntimeError(f'Greedy output mismatch at batch={batch}, rep={rep}; see stdout files')
             for side in ('before', 'after'):
                 _, binary = builds[side]
                 label = f'b{batch}_{side}'
