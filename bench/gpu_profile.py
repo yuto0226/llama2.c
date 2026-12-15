@@ -94,6 +94,8 @@ def profile_ncu(binary, model, batch, steps, seed, outdir, label, kernel):
            str(binary), str(model), '-t', '0', '-s', str(seed), '-n', str(steps), '-b', str(batch)]
     with (outdir / f'{label}.ncu.log').open('w') as log:
         subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT, check=True)
+    if not (outdir / f'{label}.ncu-rep').is_file():
+        raise RuntimeError(f'Nsight Compute captured no kernel; inspect {outdir / (label + ".ncu.log")}')
 
 
 def main():
