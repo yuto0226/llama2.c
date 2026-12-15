@@ -76,7 +76,8 @@ def profile_nsys(binary, model, batch, steps, seed, outdir, label):
     for name in ('cuda_gpu_kern_sum', 'cuda_gpu_mem_time_sum', 'cuda_gpu_mem_size_sum',
                  'cuda_api_sum'):
         with (outdir / f'{label}.{name}.csv').open('w') as out:
-            proc = subprocess.run(['nsys', 'stats', '--report', name, '--format', 'csv',
+            proc = subprocess.run(['nsys', 'stats', '--force-export=true',
+                                   '--report', name, '--format', 'csv',
                                    str(report)], stdout=out, stderr=subprocess.PIPE, text=True,
                                   env={**os.environ, 'TMPDIR': str(scratch)})
             if proc.returncode:
