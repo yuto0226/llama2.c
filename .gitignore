@@ -20,3 +20,8 @@ results/gpu/*/*.sqlite
 results/gpu/*/*.nsys.log
 results/gpu/*/*.stdout.txt
 results/gpu/*/nsys_tmp/
+
+# CPU profiler scratch; selected reports are committed under results/cpu
+bench/cpu/results/
+results/cpu/*/*.sqlite
+results/cpu/*/*.log
