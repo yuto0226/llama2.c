@@ -139,7 +139,7 @@ def main():
             for side in ('before', 'after'):
                 _, binary = builds[side]
                 label = f'b{batch}_{side}'
-                if args.nsys:
+                if args.nsys and stage[side].get('target', 'cuda') != 'runopt':
                     profile_nsys(binary, model, batch, args.steps, args.seed, out, label)
                 if args.ncu_kernel and stage[side].get('target', 'cuda') != 'runopt':
                     profile_ncu(binary, model, batch, args.steps, args.seed, out, label,
