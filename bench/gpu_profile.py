@@ -128,7 +128,15 @@ def main():
                                  Path(tmp) / side, args.arch)
         metadata = dict(stage=stage, commits={k: v[0] for k, v in builds.items()},
                         model=str(model), arch=args.arch, batches=args.batch,
-                        steps=args.steps, reps=args.reps, seed=args.seed)
+                        steps=args.steps, reps=args.reps, seed=args.seed,
+                        slurm_job_id=os.getenv('SLURM_JOB_ID'),
+                        slurm_cpus_per_task=os.getenv('SLURM_CPUS_PER_TASK'),
+                        pool_threads=os.getenv('POOL_THREADS'))
+        if shutil.which('nvidia-smi'):
+            gpu = subprocess.run(['nvidia-smi', '--query-gpu=name,driver_version',
+                                  '--format=csv,noheader'], capture_output=True, text=True)
+            if gpu.returncode == 0:
+                metadata['gpu'] = gpu.stdout.strip()
         (out / 'metadata.json').write_text(json.dumps(metadata, indent=2) + '\n')
         rows = []
         for batch in args.batch:
