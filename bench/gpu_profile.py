@@ -4,6 +4,7 @@ import argparse
 import csv
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -63,17 +64,21 @@ def decode(binary, model, batch, steps, seed, log):
 
 def profile_nsys(binary, model, batch, steps, seed, outdir, label):
     prefix = outdir / label
+    scratch = outdir / 'nsys_tmp'
+    scratch.mkdir(exist_ok=True)
     cmd = ['nsys', 'profile', '--trace=cuda,nvtx,osrt', '--sample=none',
            '--force-overwrite=true', '-o', str(prefix), str(binary), str(model),
            '-t', '0', '-s', str(seed), '-n', str(steps), '-b', str(batch)]
     with (outdir / f'{label}.nsys.log').open('w') as log:
-        subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT, check=True)
+        subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT, check=True,
+                       env={**os.environ, 'TMPDIR': str(scratch)})
     report = prefix.with_suffix('.nsys-rep')
     for name in ('cuda_gpu_kern_sum', 'cuda_gpu_mem_time_sum', 'cuda_gpu_mem_size_sum',
                  'cuda_api_sum'):
         with (outdir / f'{label}.{name}.csv').open('w') as out:
             proc = subprocess.run(['nsys', 'stats', '--report', name, '--format', 'csv',
-                                   str(report)], stdout=out, stderr=subprocess.PIPE, text=True)
+                                   str(report)], stdout=out, stderr=subprocess.PIPE, text=True,
+                                  env={**os.environ, 'TMPDIR': str(scratch)})
             if proc.returncode:
                 raise RuntimeError(f'nsys stats {name}: {proc.stderr}')
 
