@@ -102,6 +102,8 @@ def main():
     p.add_argument('--seed', type=int, default=42)
     p.add_argument('--nsys', action='store_true', help='One uninstrumented trace per side and batch')
     p.add_argument('--ncu-kernel', help='Regex matching a representative kernel; profile one launch')
+    p.add_argument('--ncu-side', choices=['before', 'after', 'both'], default='both',
+                   help='Which side to inspect with Nsight Compute')
     args = p.parse_args()
     require('git'); require('make'); require('nvcc')
     if args.nsys: require('nsys')
@@ -141,7 +143,8 @@ def main():
                 label = f'b{batch}_{side}'
                 if args.nsys and stage[side].get('target', 'cuda') != 'runopt':
                     profile_nsys(binary, model, batch, args.steps, args.seed, out, label)
-                if args.ncu_kernel and stage[side].get('target', 'cuda') != 'runopt':
+                if (args.ncu_kernel and args.ncu_side in (side, 'both')
+                        and stage[side].get('target', 'cuda') != 'runopt'):
                     profile_ncu(binary, model, batch, args.steps, args.seed, out, label,
                                 args.ncu_kernel)
             with (out / 'runs.csv').open('w', newline='') as f:

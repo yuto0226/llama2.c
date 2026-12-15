@@ -29,6 +29,7 @@ For the CUDA baseline comparison, the CPU side has no CUDA trace, so Nsight Syst
 The plotting script writes aggregate throughput and wall-time curves plus one kernel-family time chart per batch when Nsight Systems CSVs exist. It also prints the median throughput change for each stage. Greedy stdout is hashed and each paired run must match before throughput is accepted.
 
 For a representative kernel, add `--ncu-kernel 'matmul_tiled|matvec'` (requires `ncu`). This captures one matching launch per side and batch in a separate run; choose a specific kernel name for controlled comparison. Inspect Speed Of Light, Memory Workload Analysis, Launch Statistics, Occupancy, Warp State Statistics, shared-memory conflicts and register count. Nsight Compute instrumentation changes runtime, so use `runs.csv` for speed comparisons.
+Use `--ncu-side after` for kernels introduced by a step, such as GPU argmax.
 
 ### Questions for each step
 
