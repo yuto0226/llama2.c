@@ -1,0 +1,6 @@
+Generating SQLite file /home/pp26s144/llama2.c/results/gpu/qkv_fusion/b1_before.sqlite from /home/pp26s144/llama2.c/results/gpu/qkv_fusion/b1_before.nsys-rep
+Processing [/home/pp26s144/llama2.c/results/gpu/qkv_fusion/b1_before.sqlite] with [/opt/nvidia/nsight-systems/2026.1.3/target-linux-x64/reports/cuda_gpu_mem_time_sum.py]... 
+Time (%),Total Time (ns),Count,Avg (ns),Med (ns),Min (ns),Max (ns),StdDev (ns),Operation
+99.9,71091726,65,1093718.9,288.0,256,71073742,8815577.9,[CUDA memcpy Host-to-Device]
+0.1,36992,64,578.0,576.0,512,1248,86.4,[CUDA memcpy Device-to-Host]
+
