@@ -13,3 +13,10 @@ run_*
 !run_*.h
 *.o
 build/
+
+# Local profiler scratch and replay logs; selected reports live in results/gpu
+results/ncu/
+results/gpu/*/*.sqlite
+results/gpu/*/*.nsys.log
+results/gpu/*/*.stdout.txt
+results/gpu/*/nsys_tmp/
