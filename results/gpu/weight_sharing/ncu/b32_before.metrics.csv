@@ -1,0 +1,10 @@
+kernel,metric,value,unit
+"<unnamed>::matvec(float *, const float *, const float *, int, int)",gpu__time_duration.sum,17.280000,us
+"<unnamed>::matvec(float *, const float *, const float *, int, int)",launch__registers_per_thread,32,register/thread
+"<unnamed>::matvec(float *, const float *, const float *, int, int)",launch__shared_mem_per_block_allocated,1.024000,Kbyte/block
+"<unnamed>::matvec(float *, const float *, const float *, int, int)",sm__warps_active.avg.pct_of_peak_sustained_active,85.425240,%
+"<unnamed>::matvec(float *, const float *, const float *, int, int)",dram__bytes_op_read.sum,2.462720,Mbyte
+"<unnamed>::matvec(float *, const float *, const float *, int, int)",dram__bytes_op_write.sum,0,byte
+"<unnamed>::matvec(float *, const float *, const float *, int, int)",lts__t_sectors_srcunit_tex_op_read.sum,2727152.000000,sector
+"<unnamed>::matvec(float *, const float *, const float *, int, int)",l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_ld.sum,0,
+"<unnamed>::matvec(float *, const float *, const float *, int, int)",l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_st.sum,0,

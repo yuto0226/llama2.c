@@ -1,0 +1,10 @@
+kernel,metric,value,unit
+"void <unnamed>::matmul_tiled<4>(float *, const float *, const float *, int, int)",gpu__time_duration.sum,10.528000,us
+"void <unnamed>::matmul_tiled<4>(float *, const float *, const float *, int, int)",launch__registers_per_thread,40,register/thread
+"void <unnamed>::matmul_tiled<4>(float *, const float *, const float *, int, int)",launch__shared_mem_per_block_allocated,2.048000,Kbyte/block
+"void <unnamed>::matmul_tiled<4>(float *, const float *, const float *, int, int)",sm__warps_active.avg.pct_of_peak_sustained_active,35.411347,%
+"void <unnamed>::matmul_tiled<4>(float *, const float *, const float *, int, int)",dram__bytes_op_read.sum,2.463488,Mbyte
+"void <unnamed>::matmul_tiled<4>(float *, const float *, const float *, int, int)",dram__bytes_op_write.sum,0,byte
+"void <unnamed>::matmul_tiled<4>(float *, const float *, const float *, int, int)",lts__t_sectors_srcunit_tex_op_read.sum,670116.000000,sector
+"void <unnamed>::matmul_tiled<4>(float *, const float *, const float *, int, int)",l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_ld.sum,0,
+"void <unnamed>::matmul_tiled<4>(float *, const float *, const float *, int, int)",l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_st.sum,0,
