@@ -1,0 +1,16 @@
+Generating SQLite file /home/pp26s144/llama2.c/results/gpu/cublas/b32_after.sqlite from /home/pp26s144/llama2.c/results/gpu/cublas/b32_after.nsys-rep
+Processing [/home/pp26s144/llama2.c/results/gpu/cublas/b32_after.sqlite] with [/opt/nvidia/nsight-systems/2026.1.3/target-linux-x64/reports/cuda_gpu_kern_sum.py]... 
+Time (%),Total Time (ns),Instances,Avg (ns),Med (ns),Min (ns),Max (ns),StdDev (ns),Name
+40.7,35922676,2368,15170.0,12448.0,11648,110400,15464.6,void cutlass::Kernel2<cutlass_80_simt_sgemm_128x64_8x5_tn_align1>(T1::Params)
+32.3,28441244,3072,9258.2,9216.0,8960,10016,155.5,void cutlass::Kernel2<cutlass_80_simt_sgemm_128x32_8x5_tn_align1>(T1::Params)
+8.5,7485237,5376,1392.3,1216.0,1183,2144,291.1,"void cublasLt::splitKreduce_kernel<(int)32, (int)16, int, float, float, float, float, (bool)0, float, float, float, (bool)1, (bool)0, (bool)0, (bool)0>(cublasLt::cublasSplitKParams<T6>, const T4 *, const T10 *, T9 *, T5 *, const T6 *, const T6 *, const T11 *, const T4 *, T11 *, void *, long, T6 *, int *, T6 *, T6 *, const T6 *, const T6 *, const T6 *, const T6 *, const T6 *)"
+6.6,5856218,1600,3660.1,3648.0,3456,4032,103.0,"<unnamed>::rmsnorm(float *, const float *, const float *, int)"
+3.4,3041628,768,3960.5,4000.0,1056,7008,1449.8,"<unnamed>::weighted_sum(float *, const float *, const float *, int, int, int, int, unsigned long, int)"
+3.0,2679421,768,3488.8,3488.0,1152,5632,1213.1,"<unnamed>::scores_kernel(float *, const float *, const float *, int, int, int, int, unsigned long, int)"
+1.4,1259358,768,1639.8,1632.0,1600,3168,59.3,"<unnamed>::rope_cache(float *, const float *, const float *, float *, float *, int, int, int, int, unsigned long, int)"
+1.4,1232415,768,1604.7,1568.0,1536,2048,88.7,"<unnamed>::softmax_kernel(float *, int, int)"
+1.3,1169694,1536,761.5,768.0,735,864,20.0,"<unnamed>::add(float *, const float *, int)"
+0.8,700510,768,912.1,896.0,896,1088,17.4,"<unnamed>::swiglu(float *, const float *, int)"
+0.4,324160,64,5065.0,5056.0,4832,5312,105.4,"<unnamed>::argmax(int *, const float *, int)"
+0.1,64896,64,1014.0,992.0,960,1536,70.7,"<unnamed>::embed(float *, const float *, const int *, int)"
+

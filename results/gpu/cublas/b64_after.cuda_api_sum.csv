@@ -1,0 +1,25 @@
+Generating SQLite file /home/pp26s144/llama2.c/results/gpu/cublas/b64_after.sqlite from /home/pp26s144/llama2.c/results/gpu/cublas/b64_after.nsys-rep
+Processing [/home/pp26s144/llama2.c/results/gpu/cublas/b64_after.sqlite] with [/opt/nvidia/nsight-systems/2026.1.3/target-linux-x64/reports/cuda_api_sum.py]... 
+Time (%),Total Time (ns),Num Calls,Avg (ns),Med (ns),Min (ns),Max (ns),StdDev (ns),Name
+39.4,164388932,17,9669937.2,4550.0,1270,163493916,39639596.8,cudaMalloc
+19.4,80836842,129,626642.2,96370.0,4460,71454485,6285193.8,cudaMemcpy
+15.7,65363743,6,10893957.2,14611047.0,137391,17447095,7448413.8,cuLibraryLoadData
+7.0,29249938,5376,5440.8,4310.0,2710,7619381,103868.1,cudaLaunchKernelExC
+6.9,28607819,7168,3991.0,4185.5,2560,344152,4217.7,cudaLaunchKernel
+4.9,20250365,5376,3766.8,3900.0,2400,377243,5279.5,cuLaunchKernel
+2.3,9612044,18,534002.4,14945.0,2320,3563074,1000410.0,cudaFree
+1.4,5687672,5376,1058.0,1110.0,560,113750,1575.4,cudaEventRecord
+1.3,5323554,32256,165.0,150.0,90,9860,136.2,cuStreamGetCaptureInfo_v2
+0.9,3883056,5376,722.3,350.0,240,1887462,25751.8,cuKernelGetFunction
+0.6,2468875,10881,226.9,210.0,120,32270,378.0,cuStreamGetGreenCtx
+0.3,1186765,7168,165.6,160.0,90,7280,129.9,cuKernelGetName
+0.1,227230,880,258.2,210.0,90,4340,198.4,cuGetProcAddress_v2
+0.0,47101,16,2943.8,1075.0,340,16090,4349.0,cuLibraryGetKernel
+0.0,18460,18,1025.6,365.0,250,9580,2233.0,cudaEventCreateWithFlags
+0.0,16140,1,16140.0,16140.0,16140,16140,0.0,cudaEventQuery
+0.0,13320,4,3330.0,1665.0,1020,8970,3798.4,cudaDeviceSynchronize
+0.0,11540,4,2885.0,1705.0,1460,6670,2529.1,cuInit
+0.0,8650,18,480.6,315.0,220,2700,566.2,cudaEventDestroy
+0.0,3750,3,1250.0,270.0,240,3240,1723.5,cuModuleGetLoadingMode
+0.0,2570,3,856.7,390.0,360,1820,834.4,cudaGetDriverEntryPointByVersion
+

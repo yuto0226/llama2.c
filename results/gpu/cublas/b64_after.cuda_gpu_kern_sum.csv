@@ -1,0 +1,17 @@
+Generating SQLite file /home/pp26s144/llama2.c/results/gpu/cublas/b64_after.sqlite from /home/pp26s144/llama2.c/results/gpu/cublas/b64_after.nsys-rep
+Processing [/home/pp26s144/llama2.c/results/gpu/cublas/b64_after.sqlite] with [/opt/nvidia/nsight-systems/2026.1.3/target-linux-x64/reports/cuda_gpu_kern_sum.py]... 
+Time (%),Total Time (ns),Instances,Avg (ns),Med (ns),Min (ns),Max (ns),StdDev (ns),Name
+40.5,40945719,3840,10662.9,9856.0,9440,14848,1662.0,void cutlass::Kernel2<cutlass_80_simt_sgemm_64x64_8x5_tn_align1>(T1::Params)
+23.5,23794980,1536,15491.5,15488.0,14880,16800,263.9,void cutlass::Kernel2<cutlass_80_simt_sgemm_128x64_8x5_tn_align1>(T1::Params)
+9.1,9236056,5376,1718.0,1568.0,1535,2304,223.5,"void cublasLt::splitKreduce_kernel<(int)32, (int)16, int, float, float, float, float, (bool)0, float, float, float, (bool)1, (bool)0, (bool)0, (bool)0>(cublasLt::cublasSplitKParams<T6>, const T4 *, const T10 *, T9 *, T5 *, const T6 *, const T6 *, const T11 *, const T4 *, T11 *, void *, long, T6 *, int *, T6 *, T6 *, const T6 *, const T6 *, const T6 *, const T6 *, const T6 *)"
+6.7,6792505,64,106132.9,106096.0,104448,108000,769.5,"void magma_sgemmEx_kernel<float, float, float, (bool)1, (bool)0, (int)6, (int)4, (int)6, (int)3, (int)4>(int, int, int, BatchedTensor, int, BatchedTensor, int, BatchedTensor, int, BatchedTensor, int, int, int, const T1 *, const T1 *, T1, T1, int, cublasLtEpilogue_t, int, const void *, long)"
+5.9,5983033,1600,3739.4,3712.0,3456,4416,131.7,"<unnamed>::rmsnorm(float *, const float *, const float *, int)"
+4.6,4674394,768,6086.5,6112.0,1248,11040,2609.9,"<unnamed>::weighted_sum(float *, const float *, const float *, int, int, int, int, unsigned long, int)"
+4.2,4278332,768,5570.7,5504.0,1312,9888,2336.4,"<unnamed>::scores_kernel(float *, const float *, const float *, int, int, int, int, unsigned long, int)"
+1.5,1505471,768,1960.2,1952.0,1856,2400,95.1,"<unnamed>::softmax_kernel(float *, int, int)"
+1.3,1348352,768,1755.7,1760.0,1696,4224,96.1,"<unnamed>::rope_cache(float *, const float *, const float *, float *, float *, int, int, int, int, unsigned long, int)"
+1.2,1254877,1536,817.0,832.0,768,1024,17.7,"<unnamed>::add(float *, const float *, int)"
+0.9,918845,768,1196.4,1184.0,1152,1536,55.0,"<unnamed>::swiglu(float *, const float *, int)"
+0.3,337535,64,5274.0,5248.0,5024,5824,125.0,"<unnamed>::argmax(int *, const float *, int)"
+0.1,74336,64,1161.5,1152.0,1056,1696,89.0,"<unnamed>::embed(float *, const float *, const int *, int)"
+

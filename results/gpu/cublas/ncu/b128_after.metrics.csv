@@ -1,0 +1,10 @@
+kernel,metric,value,unit
+void Kernel2<cutlass_80_simt_sgemm_64x128_8x5_tn_align1>(Params),gpu__time_duration.sum,16.224000,us
+void Kernel2<cutlass_80_simt_sgemm_64x128_8x5_tn_align1>(Params),launch__registers_per_thread,138,register/thread
+void Kernel2<cutlass_80_simt_sgemm_64x128_8x5_tn_align1>(Params),launch__shared_mem_per_block_allocated,31.744000,Kbyte/block
+void Kernel2<cutlass_80_simt_sgemm_64x128_8x5_tn_align1>(Params),sm__warps_active.avg.pct_of_peak_sustained_active,9.612530,%
+void Kernel2<cutlass_80_simt_sgemm_64x128_8x5_tn_align1>(Params),dram__bytes_op_read.sum,2.797568,Mbyte
+void Kernel2<cutlass_80_simt_sgemm_64x128_8x5_tn_align1>(Params),dram__bytes_op_write.sum,0,byte
+void Kernel2<cutlass_80_simt_sgemm_64x128_8x5_tn_align1>(Params),lts__t_sectors_srcunit_tex_op_read.sum,285696.000000,sector
+void Kernel2<cutlass_80_simt_sgemm_64x128_8x5_tn_align1>(Params),l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_ld.sum,14,
+void Kernel2<cutlass_80_simt_sgemm_64x128_8x5_tn_align1>(Params),l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_st.sum,0,
