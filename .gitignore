@@ -25,3 +25,4 @@ results/gpu/*/nsys_tmp/
 bench/cpu/results/
 results/cpu/*/*.sqlite
 results/cpu/*/*.log
+results/cpu/**/*.log
