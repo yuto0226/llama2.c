@@ -34,8 +34,8 @@ def kernel_totals(directory, batch, side):
             continue
         lower = name.lower()
         family = next((label for label, terms in (
+            ('ffn', ('ffn_', 'swiglu', 'ffn>')),
             ('projection', ('matvec', 'matmul_tiled', 'gemm')),
-            ('ffn', ('ffn_', 'swiglu')),
             ('attention', ('scores_kernel', 'softmax_kernel', 'weighted_sum', 'rope_cache')),
             ('argmax', ('argmax',)),
             ('norm', ('rmsnorm',)),
