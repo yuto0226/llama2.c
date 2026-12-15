@@ -1,0 +1,12 @@
+Generating SQLite file /home/pp26s144/llama2.c/results/gpu/argmax/b8_after.sqlite from /home/pp26s144/llama2.c/results/gpu/argmax/b8_after.nsys-rep
+Processing [/home/pp26s144/llama2.c/results/gpu/argmax/b8_after.sqlite] with [/opt/nvidia/nsight-systems/2026.1.3/target-linux-x64/reports/cuda_api_sum.py]... 
+Time (%),Total Time (ns),Num Calls,Avg (ns),Med (ns),Min (ns),Max (ns),StdDev (ns),Name
+52.4,170191417,14,12156529.8,3970.0,1790,169589293,45312350.0,cudaMalloc
+30.2,98057809,129,760138.1,158631.0,3360,87010946,7653728.2,cudaMemcpy
+15.7,50882993,12544,4056.4,3930.0,3550,351113,3635.8,cudaLaunchKernel
+1.0,3358402,14,239885.9,3355.0,2060,1191387,412385.3,cudaFree
+0.7,2116332,12544,168.7,150.0,130,7830,112.0,cuKernelGetName
+0.1,183921,1,183921.0,183921.0,183921,183921,0.0,cuLibraryLoadData
+0.0,4870,10,487.0,460.0,320,700,118.4,cuLibraryGetKernel
+0.0,2300,1,2300.0,2300.0,2300,2300,0.0,cuModuleGetLoadingMode
+

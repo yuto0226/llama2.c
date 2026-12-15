@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="520" viewBox="0 0 900 520">
+<rect width="100%" height="100%" fill="white"/>
+<text x="450.0" y="30" text-anchor="middle" font-size="20">argmax: Aggregate tok/s</text>
+<path d="M100 60V440H865" stroke="#333" fill="none"/>
+<text x="450.0" y="502" text-anchor="middle">Batch size</text>
+<text x="20" y="260.0" transform="rotate(-90 20 260.0)" text-anchor="middle">Aggregate tok/s</text>
+<line x1="100" x2="865" y1="440.0" y2="440.0" stroke="#ddd"/>
+<text x="92" y="444.0" text-anchor="end" font-size="12">0</text>
+<line x1="100" x2="865" y1="345.0" y2="345.0" stroke="#ddd"/>
+<text x="92" y="349.0" text-anchor="end" font-size="12">3696</text>
+<line x1="100" x2="865" y1="250.0" y2="250.0" stroke="#ddd"/>
+<text x="92" y="254.0" text-anchor="end" font-size="12">7392</text>
+<line x1="100" x2="865" y1="155.0" y2="155.0" stroke="#ddd"/>
+<text x="92" y="159.0" text-anchor="end" font-size="12">11088</text>
+<line x1="100" x2="865" y1="60.0" y2="60.0" stroke="#ddd"/>
+<text x="92" y="64.0" text-anchor="end" font-size="12">14784</text>
+<text x="100.0" y="462" text-anchor="middle" font-size="12">1</text>
+<text x="142.2" y="462" text-anchor="middle" font-size="12">8</text>
+<text x="286.7" y="462" text-anchor="middle" font-size="12">32</text>
+<text x="479.5" y="462" text-anchor="middle" font-size="12">64</text>
+<text x="865.0" y="462" text-anchor="middle" font-size="12">128</text>
+<polyline points="100.0,402.3 142.2,291.1 286.7,236.0 479.5,221.8 865.0,216.2" fill="none" stroke="#2563eb" stroke-width="2.5"/>
+<circle cx="100.0" cy="402.3" r="4" fill="#2563eb"/>
+<circle cx="142.2" cy="291.1" r="4" fill="#2563eb"/>
+<circle cx="286.7" cy="236.0" r="4" fill="#2563eb"/>
+<circle cx="479.5" cy="221.8" r="4" fill="#2563eb"/>
+<circle cx="865.0" cy="216.2" r="4" fill="#2563eb"/>
+<text x="100" y="468" fill="#2563eb" font-size="13">before</text>
+<polyline points="100.0,398.5 142.2,237.6 286.7,133.4 479.5,104.6 865.0,94.5" fill="none" stroke="#ea580c" stroke-width="2.5"/>
+<circle cx="100.0" cy="398.5" r="4" fill="#ea580c"/>
+<circle cx="142.2" cy="237.6" r="4" fill="#ea580c"/>
+<circle cx="286.7" cy="133.4" r="4" fill="#ea580c"/>
+<circle cx="479.5" cy="104.6" r="4" fill="#ea580c"/>
+<circle cx="865.0" cy="94.5" r="4" fill="#ea580c"/>
+<text x="265" y="468" fill="#ea580c" font-size="13">after</text>
+</svg>

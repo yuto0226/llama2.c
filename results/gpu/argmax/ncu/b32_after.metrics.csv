@@ -1,0 +1,9 @@
+kernel,metric,value,unit
+"<unnamed>::argmax(int *, const float *, int)",gpu__time_duration.sum,7.936000,us
+"<unnamed>::argmax(int *, const float *, int)",launch__registers_per_thread,40,register/thread
+"<unnamed>::argmax(int *, const float *, int)",launch__shared_mem_per_block_allocated,1.152000,Kbyte/block
+"<unnamed>::argmax(int *, const float *, int)",sm__warps_active.avg.pct_of_peak_sustained_active,15.274309,%
+"<unnamed>::argmax(int *, const float *, int)",dram__bytes_op_read.sum,4.103168,Mbyte
+"<unnamed>::argmax(int *, const float *, int)",dram__bytes_op_write.sum,0,byte
+"<unnamed>::argmax(int *, const float *, int)",l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_ld.sum,0,
+"<unnamed>::argmax(int *, const float *, int)",l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_st.sum,0,
