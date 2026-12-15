@@ -13,6 +13,7 @@ METRICS = (
     'sm__warps_active.avg.pct_of_peak_sustained_active',
     'dram__bytes_op_read.sum',
     'dram__bytes_op_write.sum',
+    'lts__t_sectors_srcunit_tex_op_read.sum',
     'l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_ld.sum',
     'l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_st.sum',
 )
