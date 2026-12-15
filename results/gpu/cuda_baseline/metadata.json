@@ -1,0 +1,32 @@
+{
+  "stage": {
+    "before": {
+      "rev": "ae948ef",
+      "target": "runopt"
+    },
+    "after": {
+      "rev": "be87f33",
+      "target": "cuda"
+    }
+  },
+  "commits": {
+    "before": "ae948ef71692e3d7ab03fe2926df6c485d99b4b4",
+    "after": "be87f3315fc33f09704252009aef3f2b2e1e5e4c"
+  },
+  "model": "/home/pp26s144/llama2.c/stories110M.bin",
+  "arch": "sm_120",
+  "batches": [
+    1,
+    8,
+    32,
+    64,
+    128
+  ],
+  "steps": 64,
+  "reps": 3,
+  "seed": 42,
+  "slurm_cpus_per_task": "2",
+  "pool_threads": "2",
+  "slurm_job_id": "421534",
+  "gpu": "NVIDIA GeForce RTX 5090"
+}

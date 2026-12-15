@@ -1,0 +1,13 @@
+Generating SQLite file /home/pp26s144/llama2.c/results/gpu/cuda_baseline/b1_after.sqlite from /home/pp26s144/llama2.c/results/gpu/cuda_baseline/b1_after.nsys-rep
+Processing [/home/pp26s144/llama2.c/results/gpu/cuda_baseline/b1_after.sqlite] with [/opt/nvidia/nsight-systems/2026.1.3/target-linux-x64/reports/cuda_gpu_kern_sum.py]... 
+Time (%),Total Time (ns),Instances,Avg (ns),Med (ns),Min (ns),Max (ns),StdDev (ns),Name
+66.3,25805862,5440,4743.7,3168.0,2688,63840,6513.8,"<unnamed>::matvec(float *, const float *, const float *, int, int)"
+14.9,5792441,1600,3620.3,3616.0,3424,4064,98.5,"<unnamed>::rmsnorm(float *, const float *, const float *, int)"
+6.1,2376445,768,3094.3,3136.0,928,5280,1127.4,"<unnamed>::weighted_sum(float *, const float *, const float *, int, int, int, int, unsigned long, int)"
+2.8,1086942,768,1415.3,1408.0,1376,1920,46.1,"<unnamed>::rope_cache(float *, const float *, const float *, float *, float *, int, int, int, int, unsigned long, int)"
+2.7,1051358,768,1369.0,1344.0,992,1760,89.3,"<unnamed>::scores_kernel(float *, const float *, const float *, int, int, int, int, unsigned long, int)"
+2.7,1048894,768,1365.7,1344.0,1312,1792,85.2,"<unnamed>::softmax_kernel(float *, int, int)"
+2.6,1008735,1536,656.7,672.0,639,704,16.4,"<unnamed>::add(float *, const float *, int)"
+1.8,688608,768,896.6,896.0,864,960,13.1,"<unnamed>::swiglu(float *, const float *, int)"
+0.2,72416,64,1131.5,1056.0,992,1664,141.1,"<unnamed>::embed(float *, const float *, const int *, int)"
+
