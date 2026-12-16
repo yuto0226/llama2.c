@@ -37,6 +37,14 @@ runfast: run.c
 runopt: run.c
 	$(CC) -Ofast -march=native -pthread -o run run.c -lm
 
+# Data parallel across nodes. Build on a compute node: -march=native on the
+# login node emits code whose first MPI collective deadlocks on the allocated
+# ones. Launch with
+#   srun --nodes=N --ntasks=N --cpus-per-task=8 ./run <model> -b 32
+.PHONY: mpi
+mpi: run.c
+	mpicc -Ofast -march=native -pthread -DUSE_MPI -o run run.c -lm
+
 runomp: run.c
 	$(CC) -Ofast -fopenmp -march=native run.c  -lm  -o run -pthread
 	$(CC) -Ofast -fopenmp -march=native runq.c  -lm  -o runq

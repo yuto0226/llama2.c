@@ -627,6 +627,47 @@ float* forward_batch(Transformer *transformer, int *tokens, int pos, int B) {
 //      POOL_BIND=none    (default: bind to physical cores first)
 //      POOL_SPINS=<n>    (default 0; PAUSEs before yielding)
 
+// ----------------------------------------------------------------------------
+// Optional data parallelism across nodes, built with -DUSE_MPI
+//
+// One node already streams its weights at 93% of the chip's ceiling, so the
+// only thing left to add is another memory system. Each rank decodes its own
+// batch out of its own copy of the weights and nothing is communicated until
+// the reduction at the end. Splitting one node into ranks instead costs one
+// weight stream per rank: eight ranks move eight times the bytes for the same
+// work and run 7.4x slower, because threads share the weights and processes
+// do not. Tensor parallelism would cut the per-sequence latency too, but it
+// has to all-gather B * dim / ranks floats twice per layer, and these compute
+// nodes are joined by one gigabit link
+#ifdef USE_MPI
+#include <mpi.h>
+static int par_rank = 0, par_size = 1;
+static void par_init(int* argc, char*** argv) {
+    MPI_Init(argc, argv);
+    MPI_Comm_rank(MPI_COMM_WORLD, &par_rank);
+    MPI_Comm_size(MPI_COMM_WORLD, &par_size);
+}
+// Hold every rank here so they stream at the same time. Without it a rank that
+// loads first would finish while the others are still starting, and the summed
+// throughput would count an idle machine as its own
+static void par_sync(void) { MPI_Barrier(MPI_COMM_WORLD); }
+static void par_report(double local, int B) {
+    double sum = 0, slowest = 0;
+    MPI_Reduce(&local, &sum, 1, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+    MPI_Reduce(&local, &slowest, 1, MPI_DOUBLE, MPI_MIN, 0, MPI_COMM_WORLD);
+    if (par_rank == 0 && par_size > 1)
+        fprintf(stderr, "ranks=%d batch=%d aggregate tok/s: %f  (slowest rank %f)\n",
+                par_size, B, sum, slowest);
+}
+static void par_finish(void) { MPI_Finalize(); }
+#else
+enum { par_rank = 0, par_size = 1 };
+static void par_init(int* argc, char*** argv) { (void) argc; (void) argv; }
+static void par_sync(void) {}
+static void par_report(double local, int B) { (void) local; (void) B; }
+static void par_finish(void) {}
+#endif
+
 #include <pthread.h>
 #include <stdatomic.h>
 #include <sched.h>
@@ -1947,6 +1988,8 @@ void generate_batch(Transformer *transformer, Tokenizer *tokenizer, Sampler *sam
     int* next  = (int*)malloc(B * sizeof(int));
     for (int b = 0; b < B; b++) token[b] = prompt_tokens[0];
 
+    par_sync();
+
     long start = 0;
     int pos = 0;
     int diverged = 0;
@@ -1973,8 +2016,12 @@ void generate_batch(Transformer *transformer, Tokenizer *tokenizer, Sampler *sam
     if (pos > 1) {
         long end = time_in_ms();
         double secs = (end - start) / 1000.0;
-        fprintf(stderr, "achieved tok/s: %f\n", (pos - 1) / secs);
-        fprintf(stderr, "batch=%d aggregate tok/s: %f\n", B, B * (pos - 1) / secs);
+        double agg = B * (pos - 1) / secs;
+        if (par_size == 1) {
+            fprintf(stderr, "achieved tok/s: %f\n", (pos - 1) / secs);
+            fprintf(stderr, "batch=%d aggregate tok/s: %f\n", B, agg);
+        }
+        par_report(agg, B);
     }
     if (diverged) fprintf(stderr, "WARNING: sequences diverged, batching is wrong\n");
 
@@ -2085,6 +2132,7 @@ void error_usage() {
 }
 
 int main(int argc, char *argv[]) {
+    par_init(&argc, &argv);
 
     // default parameters
     char *checkpoint_path = NULL;  // e.g. out/model.bin
@@ -2119,12 +2167,16 @@ int main(int argc, char *argv[]) {
 
     // parameter validation/overrides
     if (rng_seed <= 0) rng_seed = (unsigned int)time(NULL);
+    rng_seed += par_rank;                // each rank decodes different sequences
     if (temperature < 0.0) temperature = 0.0;
     if (topp < 0.0 || 1.0 < topp) topp = 0.9;
     if (steps < 0) steps = 0;
 
     // build the Transformer via the model .bin file
     Transformer transformer;
+    if (par_rank != 0 && !freopen("/dev/null", "w", stdout)) {
+        perror("freopen"); exit(EXIT_FAILURE);
+    }
     build_transformer(&transformer, checkpoint_path);
     if (steps == 0 || steps > transformer.config.seq_len) steps = transformer.config.seq_len; // override to ~max length
 
@@ -2147,6 +2199,7 @@ int main(int argc, char *argv[]) {
     }
 
     // memory and file handles cleanup
+    par_finish();
     free_sampler(&sampler);
     free_tokenizer(&tokenizer);
     free_transformer(&transformer);
