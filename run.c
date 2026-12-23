@@ -29,8 +29,6 @@ typedef struct {
     int seq_len; // max sequence length
 } Config;
 
-// Weight flags select the in-memory representation of an FP32 checkpoint
-
 typedef float Weight;
 typedef Weight NormWeight;
 static inline int weight_stride(int n) { return n; }
@@ -61,7 +59,6 @@ typedef struct {
 #include "run_cuda.h"
 #endif
 
-// Build with -DKV_FP16 to reduce cache storage, keeping computation in FP32
 typedef float KeyCache;
 typedef float ValueCache;
 
@@ -79,7 +76,6 @@ typedef struct {
     float *vb; // batched value staging (B, kv_dim)
     float *att; // buffer for scores/attention values (n_heads, seq_len)
     float *logits; // output logits
-    // Each KV head reads consecutive positions during attention
     // [batch][layer][kv_head][position][head_size]
     KeyCache* key_cache;
     ValueCache* value_cache;
@@ -114,9 +110,7 @@ int g_batch = 1;   // set from -b before build_transformer
 #endif
 
 void malloc_run_state(RunState* s, Config* p) {
-    // Activations are batch-major: [B][dim]. The matmul kernel wants each
-    // sequence's vector contiguous, and so do attention and the elementwise
-    // ops, so no transpose is needed anywhere
+    // Activations are [B][dim]
     int kv_dim = (p->dim / p->n_heads) * p->n_kv_heads;
     long B = g_batch;
 #ifdef USE_CUDA
@@ -227,7 +221,7 @@ static size_t check_payload(FILE *file, const Config *p, ssize_t bytes, int shar
         exit(EXIT_FAILURE);
     }
     size_t count = (bytes - sizeof(Config)) / sizeof(float);
-    // Count dim-wide rows, excluding the legacy RoPE tables
+    // Count dim-wide rows, excluding the RoPE tables
     unsigned long long dim = p->dim, hs = dim / p->n_heads;
     unsigned long long per_layer = 2 + 2 * (dim + hs * p->n_kv_heads) + 3ULL * p->hidden_dim;
     unsigned long long fixed = 1 + (unsigned long long) p->vocab_size * (shared ? 1 : 2);
@@ -412,28 +406,16 @@ float* forward_batch(Transformer *transformer, int *tokens, int pos, int B) {
     return s->host_logits;
 }
 #else
-// Persistent thread pool, replacing OpenMP's fork/join
-//
-// Waiting is yield-then-block with no spinning by default: the parallel
-// regions are short and memory-bound, so a thread that finished early and
-// spins steals bandwidth from the threads still working
+// Persistent thread pool. Idle workers yield, then block on a futex
 //
 // Env: POOL_THREADS=<n>  (default: physical cores)
 //      POOL_BIND=none    (default: bind to physical cores first)
 //      POOL_SPINS=<n>    (default 0; PAUSEs before yielding)
+//      POOL_SCHED=weighted|static|dynamic  (default weighted)
 
 // ----------------------------------------------------------------------------
-// Optional data parallelism across nodes, built with -DUSE_MPI
-//
-// One node already streams its weights at 93% of the chip's ceiling, so the
-// only thing left to add is another memory system. Each rank decodes its own
-// batch out of its own copy of the weights and nothing is communicated until
-// the reduction at the end. Splitting one node into ranks instead costs one
-// weight stream per rank: eight ranks move eight times the bytes for the same
-// work and run 7.4x slower, because threads share the weights and processes
-// do not. Tensor parallelism would cut the per-sequence latency too, but it
-// has to all-gather B * dim / ranks floats twice per layer, and these compute
-// nodes are joined by one gigabit link
+// Data parallelism across nodes, built with -DUSE_MPI. Each rank decodes its
+// own batch; ranks only synchronize at the start and reduce tok/s at the end
 #ifdef USE_MPI
 #include <mpi.h>
 static int par_rank = 0, par_size = 1;
@@ -442,9 +424,7 @@ static void par_init(int* argc, char*** argv) {
     MPI_Comm_rank(MPI_COMM_WORLD, &par_rank);
     MPI_Comm_size(MPI_COMM_WORLD, &par_size);
 }
-// Hold every rank here so they stream at the same time. Without it a rank that
-// loads first would finish while the others are still starting, and the summed
-// throughput would count an idle machine as its own
+// All ranks start decoding together
 static void par_sync(void) { MPI_Barrier(MPI_COMM_WORLD); }
 static void par_report(double local, int B) {
     double sum = 0, slowest = 0;
@@ -480,7 +460,7 @@ static void par_finish(void) {}
 
 #define FEAT_GMAX 2                         // maximum number of full ZMM vectors per feature
 
-// A projection has its own output stride, including when kv_dim differs from dim
+// One output of a matmul group: out (B, d) = x (B, n) @ w (d, n)^T
 typedef struct {
     float *out;
     const Weight *w;
@@ -516,17 +496,14 @@ typedef struct {
     Task task;
     _Atomic unsigned gen;           // bumped once per parallel region (futex word)
     _Atomic int done;               // workers finished with the current region
-    _Atomic int sleepers;           // workers blocked in futex, to skip the wake syscall
+    _Atomic int sleepers;           // workers blocked in futex
     _Atomic int stop;
     int spins;                      // PAUSEs before falling back to yield
     int inited;
-    // POOL_SCHED=dynamic: workers take blocks of output rows from a shared
-    // counter, so faster cores take more of them. Static splits each
-    // projection into n equal ranges, and the slowest core sets the time
+    // POOL_SCHED=dynamic: workers take blk-row blocks from a shared counter
     int dyn, blk;
     _Atomic int next;
-    // Default (POOL_SCHED=weighted): static, contiguous ranges sized by each bound
-    // core's maximum clock, so a 5.1 GHz core gets more rows than a 3.5 GHz one
+    // POOL_SCHED=weighted: contiguous ranges sized by each bound CPU's max clock
     int weighted;
     double cut[POOL_MAX + 1];       // cumulative share of the rows, cut[n] = 1
 } Pool;
@@ -544,8 +521,7 @@ static int pool_smt_active(void) {
     return v;
 }
 
-// SMT siblings are adjacent pairs here: (0,1) (2,3) ... so physical cores are
-// the even CPUs. Fill those first, then the siblings
+// With SMT, even CPUs first, then their siblings; without SMT, CPU id
 static int pool_cpu_for(int id, int ncpu, int smt) {
     if (!smt) return id % ncpu;
     int nphys = ncpu / 2;
@@ -565,14 +541,13 @@ static void pool_bind(int id) {
 
 // ---- kernel layer ----------------------------------------------------------
 
-// One row of W shared by a small group of independent sequences
-// All callers pass a constant width so GCC can unroll the lane loop
 #ifdef __AVX512F__
 static inline __m512 load_weights(const Weight *row, int j) {
     return _mm512_loadu_ps(row + j);
 }
 #endif
 
+// One row of W against `width` sequences of X (B, n)
 static inline void dot_batch(float *out, const float *x, const Weight *row,
                              int n, int d, int width) {
     float sum[8] = {0};
@@ -586,15 +561,9 @@ static inline void dot_batch(float *out, const float *x, const Weight *row,
         out[(long)k * d] = sum[k];
 }
 
-// Rows [lo,hi) of W (d,n) against every sequence in X (B,n)
-//
-// The b loop sits inside the row loop on purpose: row i is pulled from DRAM
-// once and then hit in L1 for the other B-1 sequences, so the bytes moved per
-// pass are independent of B
 #ifdef __AVX512F__
-// X is transposed to [n][width]. Round the batch up to eight lanes, so
-// each feature needs at most two loads. For 24 sequences those are one
-// ZMM and one YMM. Only the last scatter can have padded lanes
+// `rows` rows of W against X transposed to [n][width] (width 16, 24 or 32).
+// Writes the result back to [B][d] with masked scatters
 static inline __attribute__((always_inline)) void feat_rows(
         float* out, const float* x, const Weight* w, int n, int d,
         int width, int rows, __m512i off, __mmask16 last) {
@@ -625,7 +594,6 @@ static inline __attribute__((always_inline)) void feat_rows(
         }
         first += len;
     }
-    // Output is still [B][d], with no padding between sequences
     for (int u = 0; u < rows; u++) {
         for (int g = 0; g < full; g++) {
             __mmask16 mask = (g + 1) * 16 == width ? last : 0xffff;
@@ -637,7 +605,7 @@ static inline __attribute__((always_inline)) void feat_rows(
     }
 }
 
-// Both width and row count are compile-time constants in each inner loop
+// Rows [lo,hi) in groups of 8, then one at a time
 static inline __attribute__((always_inline)) void feat_block(
         float* xout, const float* x, const Weight* w, int n, int d,
         int lo, int hi, int width, int B) {
@@ -658,8 +626,7 @@ static void matmul_kernel_feat(float* xout, const float* x, const Weight* w,
     else              feat_block(xout, x, w, n, d, lo, hi, 32, B);
 }
 
-// Three rows by eight sequences leave room for weights and an input
-// alongside the 24 vector accumulators. The caller handles partial tiles
+// 3 rows x 8 sequences, 24 accumulators
 static inline void dot_tile(float *out, const float *x, const Weight *w,
                             int n, int d) {
     __m512 a[8] = {0}, b[8] = {0}, c[8] = {0};
@@ -687,7 +654,7 @@ static inline void dot_tile(float *out, const float *x, const Weight *w,
 
 void matmul_kernel(float* xout, const float* x, const Weight* w,
                    int n, int d, int B, int lo, int hi) {
-    // Keep the compiler-vectorized FP32 loop for a single sequence
+    // B = 1: plain dot product per row
     if (B == 1) {
         for (int i = lo; i < hi; ++i) {
             const Weight *row = w + (long)i * weight_stride(n);
@@ -698,8 +665,7 @@ void matmul_kernel(float* xout, const float* x, const Weight* w,
         return;
     }
 #ifdef __AVX512F__
-    // The feature-major path handles batches 10 through 32 upstream
-    // Handle full tiles here and leave remaining rows to the general kernel
+    // Full 3-row tiles when B is a multiple of 8; remaining rows below
     if (B >= 8 && B % 8 == 0 && n % 16 == 0) {
         for (; lo <= hi - 3; lo += 3)
             for (int b = 0; b < B; b += 8)
@@ -709,7 +675,7 @@ void matmul_kernel(float* xout, const float* x, const Weight* w,
 #endif
     for (int i = lo; i < hi; i++) {
         const Weight* row = w + (long) i * weight_stride(n);
-        // Consume groups from largest to smallest. Only one lane can remain
+        // Sequences in groups of 8, 4, 2, 1
         int b = 0;
         for (; b <= B - 8; b += 8)
             dot_batch(xout + (long)b*d + i, x + (long)b*n, row, n, d, 8);
@@ -739,7 +705,7 @@ static void attn_kernel(const Task* t, int lo, int hi) {
         long off = (long) b * t->at_kv_seq + t->at_loff + (long) (h / kvm) * sl * hs;
         KeyCache* kc = t->at_kc + off;
         ValueCache* vc = t->at_vc + off;
-        // A worker owns all queries sharing this KV head
+        // Write this position's K and V once per KV head
         if (h % kvm == 0) {
             long src = (long) b * t->at_kv_dim + (h / kvm) * hs;
             memcpy(kc + (long) pos * hs, t->at_kb + src, hs * sizeof(float));
@@ -776,7 +742,7 @@ static void mm_rows(const Task* t, const Projection* p, int lo, int hi) {
 
 static void pool_chunk(const Task* t, int id, int n) {
     if (t->kind == TASK_MATMUL && pool.dyn && n > 1) {
-        // Blocks are numbered across all projections of this dispatch
+        // Block numbers run across all projections of this dispatch
         for (;;) {
             int b = atomic_fetch_add_explicit(&pool.next, 1, memory_order_relaxed), k;
             for (k = 0; k < t->mm_count; k++) {
@@ -790,11 +756,10 @@ static void pool_chunk(const Task* t, int id, int n) {
         }
     }
     if (t->kind == TASK_MATMUL) {
-        // No projection reads another's output, so one barrier suffices
         for (int k = 0; k < t->mm_count; k++) {
             int d = t->mm_proj[k].d;
             if (pool.weighted && n == pool.nthreads) {
-                // whole 8-row tiles, so no core gets a partial one
+                // ranges in whole 8-row tiles
                 int tiles = (d + 7) / 8;
                 int lo = 8 * (int) (tiles * pool.cut[id] + 0.5), hi = 8 * (int) (tiles * pool.cut[id + 1] + 0.5);
                 mm_rows(t, &t->mm_proj[k], lo < d ? lo : d, hi < d ? hi : d);
@@ -803,7 +768,7 @@ static void pool_chunk(const Task* t, int id, int n) {
             mm_rows(t, &t->mm_proj[k], (int) ((long) d * id / n), (int) ((long) d * (id + 1) / n));
         }
     } else {
-        // Never split the queries that consume the same cache entry
+        // Split by KV head, keeping the query heads that share one together
         int group = t->at_kv_mul;
         int total = t->batch * (t->at_heads / group);
         int lo = (int) ((long) total * id / n), hi = (int) ((long) total * (id + 1) / n);
@@ -853,10 +818,10 @@ static void pool_init(void) {
     if (pool.spins < 0) pool.spins = 0;
     const char* sc = getenv("POOL_SCHED");
     pool.dyn = sc && strcmp(sc, "dynamic") == 0;
-    // default: weighted; POOL_SCHED=static gives n equal ranges
+    // static: n equal ranges
     pool.weighted = !pool.dyn && !(sc && strcmp(sc, "static") == 0);
     if (pool.weighted) {
-        // weight = the bound CPU's cpuinfo_max_freq; equal weights if unreadable
+        // weight = bound CPU's cpuinfo_max_freq, 1 if unreadable
         int ncpu = (int) sysconf(_SC_NPROCESSORS_ONLN);
         double sum = 0, wgt[POOL_MAX];
         for (int i = 0; i < n; i++) {
@@ -891,7 +856,7 @@ static void pool_dispatch(void) {
     int n = pool.nthreads;
     if (n == 1) { pool_chunk(&pool.task, 0, 1); return; }
     atomic_store_explicit(&pool.done, 0, memory_order_relaxed);
-    atomic_store_explicit(&pool.next, 0, memory_order_relaxed);   // published by the gen bump
+    atomic_store_explicit(&pool.next, 0, memory_order_relaxed);
     atomic_fetch_add_explicit(&pool.gen, 1, memory_order_release);
     if (atomic_load_explicit(&pool.sleepers, memory_order_seq_cst) > 0) {
         futex_op(&pool.gen, FUTEX_WAKE_PRIVATE, INT_MAX);
@@ -903,7 +868,7 @@ static void pool_dispatch(void) {
 }
 
 #if defined(__AVX512F__)
-// Scratch for the feature-major path, grown on demand and shared by the pool
+// Transposed input for the feature-major kernel, grown on demand
 static float *g_xf;
 static long g_xf_n;
 static void fit(float** buf, long* have, long want) {
@@ -915,19 +880,18 @@ static void fit(float** buf, long* have, long want) {
 }
 #endif
 
-// All projections in this call read the same immutable input
+// All projections read the same input x (B, n); one dispatch
 static void matmul_group(const float *x, int n, int B, const Projection *proj, int count) {
     pool.task.kind = TASK_MATMUL;
     pool.task.batch = B;
     pool.task.mm_n = n;
     pool.task.mm_feat = 0;
 #ifdef __AVX512F__
-    // At 8 and 9 sequences the row kernel avoids the transpose at similar or lower cost
+    // 10 <= B <= 32: transpose x to [n][width] for the feature-major kernel
     if (B >= 10 && B <= 32) {
         int width = (B + 7) & ~7;
         // aligned_alloc needs a multiple of 64 bytes, even when n is odd
         fit(&g_xf, &g_xf_n, ((long) n * width + 15) & ~15L);
-        // Keep the full-width transpose free of per-feature padding checks
         if (width == B) {
             for (int j = 0; j < n; j++)
                 for (int b = 0; b < B; b++) g_xf[(long) j * B + b] = x[(long) b * n + j];
@@ -943,7 +907,6 @@ static void matmul_group(const float *x, int n, int B, const Projection *proj, i
     }
 #endif
     pool.task.mm_x = x;
-    // Dispatch waits for all workers before the caller's descriptors expire
     pool.task.mm_proj = proj;
     pool.task.mm_count = count;
     pool_dispatch();
@@ -979,8 +942,7 @@ float* forward_batch(Transformer* transformer, int* tokens, int pos, int B) {
                     w->rms_att_weight + l * dim, dim);
         }
 
-        // q, k, v for every sequence at once; k and v land in staging buffers
-        // until RoPE has rotated the keys for this position
+        // q, k, v for all sequences; k and v go to staging buffers
         const Projection qkv[] = {
             {s->q,  w->wq + l * dim * stride,    dim},
             {s->kb, w->wk + l * kv_dim * stride, kv_dim},
@@ -990,8 +952,7 @@ float* forward_batch(Transformer* transformer, int* tokens, int pos, int B) {
 
         long loff = (long) l * p->seq_len * kv_dim;
 
-        // Rotate q and the staged keys before writing the cache. The angle
-        // depends only on pos and i % head_size, so there are head_size/2 of them
+        // RoPE on q and the staged keys; head_size/2 angles for this pos
         int nang = head_size / 2;
         float fcr[nang], fci[nang];
         for (int a = 0; a < nang; a++) {
@@ -1015,7 +976,7 @@ float* forward_batch(Transformer* transformer, int* tokens, int pos, int B) {
             }
         }
 
-        // Assign each KV head and all its queries to one worker
+        // Attention over B * n_heads (sequence, head) pairs
         pool.task.kind = TASK_ATTN;
         pool.task.batch = B;
         pool.task.at_q = s->q;  pool.task.at_att = s->att;  pool.task.at_xb = s->xb;
@@ -1058,7 +1019,7 @@ float* forward_batch(Transformer* transformer, int* tokens, int pos, int B) {
 
 #endif // USE_CUDA
 
-// single-sequence path, kept so chat() and the tests still work
+// Single sequence, used by chat() and the tests
 float* forward(Transformer* transformer, int token, int pos) {
     int t = token;
     return forward_batch(transformer, &t, pos, 1);
@@ -1541,9 +1502,8 @@ void generate_batch(Transformer *transformer, Tokenizer *tokenizer, Sampler *sam
 
     par_sync();
 
-    // DEMO_STREAM=1: print every sequence's pieces as "<b>\t<piece>" lines
-    // (newline and tab escaped) for bench/viewer.py, and keep going until
-    // every sequence has ended. Off by default; the benchmark path is unchanged
+    // DEMO_STREAM=1: print "<b>\t<piece>" per sequence per step for
+    // bench/viewer.py, until every sequence ends
     if (getenv("DEMO_STREAM")) {
         char* done = calloc(B, 1);
         int left = B;
@@ -1582,7 +1542,7 @@ void generate_batch(Transformer *transformer, Tokenizer *tokenizer, Sampler *sam
     while (pos < steps) {
         int forced = pos < num_prompt_tokens - 1 ? prompt_tokens[pos + 1] : -1;
         decode_step(transformer, sampler, token, pos, B, forced, next);
-        // Only greedy decoding requires identical tokens for the shared prompt
+        // Greedy: every sequence must pick the same token
         if (sampler->temperature == 0.0f) {
             for (int b = 1; b < B; b++) if (next[b] != next[0]) diverged = 1;
         }
