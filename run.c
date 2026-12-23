@@ -30,65 +30,11 @@ typedef struct {
 } Config;
 
 // Weight flags select the in-memory representation of an FP32 checkpoint
-#if defined(WEIGHT_INT8) + defined(WEIGHT_INT4) + defined(WEIGHT_FP16) > 1
-#error "Select only one weight format"
-#endif
-#if defined(WEIGHT_INT8) || defined(WEIGHT_INT4)
-#define QUANT_WEIGHTS
-#endif
-#if defined(ACT_INT8) && !defined(QUANT_WEIGHTS)
-#error "ACT_INT8 requires WEIGHT_INT8 or WEIGHT_INT4"
-#endif
-#if defined(WEIGHT_INT4) && !defined(ACT_INT8)
-#error "WEIGHT_INT4 requires ACT_INT8"
-#endif
 
-#ifdef QUANT_WEIGHTS
-// Each group stores 64 weight codes and an FP32 scale
-enum { Q8_GROUP = 64 };
-#ifdef WEIGHT_INT4
-typedef uint8_t WeightCode;
-enum { Q8_ZERO = 8, Q_BYTES = Q8_GROUP / 2 };
-#elif defined(ACT_INT8)
-typedef uint8_t WeightCode;
-enum { Q8_ZERO = 128, Q_BYTES = Q8_GROUP };
-#else
-typedef int8_t WeightCode;
-enum { Q8_ZERO = 0, Q_BYTES = Q8_GROUP };
-#endif
-typedef struct {
-    WeightCode q[Q_BYTES];
-    float scale;
-} Weight;
-typedef float NormWeight;
-
-// Each matrix row starts at a block boundary, even for a short last group
-static inline int weight_stride(int n) { return 1 + (n - 1) / Q8_GROUP; }
-static inline int weight_code(const Weight *g, int k) {
-#ifdef WEIGHT_INT4
-    // The low nibble holds feature k, the high nibble feature k + 32
-    return (g->q[k % Q_BYTES] >> (k < Q_BYTES ? 0 : 4)) & 15;
-#else
-    return g->q[k];
-#endif
-}
-static inline float weight_at(const Weight *row, int j) {
-    const Weight *g = row + j / Q8_GROUP;
-    return (weight_code(g, j % Q8_GROUP) - Q8_ZERO) * g->scale;
-}
-#else
-#ifdef WEIGHT_FP16
-#ifndef __FLT16_MANT_DIG__
-#error "WEIGHT_FP16 requires compiler support for _Float16"
-#endif
-typedef _Float16 Weight;
-#else
 typedef float Weight;
-#endif
 typedef Weight NormWeight;
 static inline int weight_stride(int n) { return n; }
 static inline float weight_at(const Weight *row, int j) { return row[j]; }
-#endif
 
 typedef struct {
     // token embedding table
@@ -112,23 +58,12 @@ typedef struct {
 } TransformerWeights;
 
 #ifdef USE_CUDA
-#if defined(WEIGHT_FP16) || defined(QUANT_WEIGHTS) || defined(KV_FP16)
-#error "The CUDA backend requires FP32 weights and KV cache"
-#endif
 #include "run_cuda.h"
 #endif
 
 // Build with -DKV_FP16 to reduce cache storage, keeping computation in FP32
-#ifdef KV_FP16
-#ifndef __FLT16_MANT_DIG__
-#error "KV_FP16 requires compiler support for _Float16"
-#endif
-typedef _Float16 KeyCache;
-typedef _Float16 ValueCache;
-#else
 typedef float KeyCache;
 typedef float ValueCache;
-#endif
 
 typedef struct {
     // current wave of activations
@@ -250,7 +185,6 @@ void free_run_state(RunState* s) {
 #undef state_alloc
 #undef state_free
 
-#ifndef QUANT_WEIGHTS
 void memory_map_weights(TransformerWeights *w, Config* p, Weight* ptr, int shared_weights) {
     int head_size = p->dim / p->n_heads;
     // make sure the multiplications below are done in 64bit to fit the parameter counts of 13B+ models
@@ -281,9 +215,8 @@ void memory_map_weights(TransformerWeights *w, Config* p, Weight* ptr, int share
     ptr += (long long) p->seq_len * head_size / 2; // skip what used to be freq_cis_imag (for RoPE)
     w->wcls = shared_weights ? w->token_embedding_table : ptr;
 }
-#endif
 
-#if defined(WEIGHT_FP16) || defined(QUANT_WEIGHTS) || defined(USE_CUDA)
+#if defined(USE_CUDA)
 static size_t check_payload(FILE *file, const Config *p, ssize_t bytes, int shared) {
     if (bytes <= (ssize_t) sizeof(Config) || (bytes - sizeof(Config)) % sizeof(float) ||
         p->dim <= 0 || p->hidden_dim <= 0 || p->n_layers <= 0 || p->vocab_size <= 0 ||
@@ -309,123 +242,7 @@ static size_t check_payload(FILE *file, const Config *p, ssize_t bytes, int shar
 }
 #endif
 
-#ifdef WEIGHT_FP16
-static Weight *read_fp16_weights(FILE *file, size_t count) {
-    Weight *packed = malloc(count * sizeof(Weight));
-    if (!packed) { fprintf(stderr, "Weight allocation failed\n"); exit(EXIT_FAILURE); }
-    enum { CHUNK = 16384 };
-    float buf[CHUNK];
-    for (size_t off = 0; off < count; ) {
-        size_t n = count - off < CHUNK ? count - off : CHUNK;
-        if (fread(buf, sizeof(float), n, file) != n) {
-            fprintf(stderr, "Failed to read weights\n");
-            exit(EXIT_FAILURE);
-        }
-        for (size_t i = 0; i < n; i++) packed[off + i] = (Weight) buf[i];
-        off += n;
-    }
-    return packed;
-}
-#endif
 
-#ifdef QUANT_WEIGHTS
-static void read_floats(FILE *file, float *dst, size_t n) {
-    if (fread(dst, sizeof(float), n, file) != n) {
-        fprintf(stderr, "Failed to read weights\n");
-        exit(EXIT_FAILURE);
-    }
-}
-
-// The same zero point applies even to an all-zero block
-static Weight *pack_matrix(FILE *file, Weight **next, float *row, size_t rows, int n) {
-    Weight *first = *next;
-    for (size_t i = 0; i < rows; i++) {
-        read_floats(file, row, n);
-        for (int j = 0; j < n; ) {
-            Weight *g = (*next)++;
-            int len = n - j < Q8_GROUP ? n - j : Q8_GROUP;
-            // Compare absolute FP32 bit patterns so NaN/Inf are detected even with -Ofast
-            uint32_t maximum = 0;
-            for (int k = 0; k < len; k++) {
-                uint32_t bits;
-                memcpy(&bits, row + j + k, sizeof(bits));
-                bits &= 0x7fffffffu;
-                if (bits > maximum) maximum = bits;
-            }
-            if (maximum >= 0x7f800000u) {
-                fprintf(stderr, "Non-finite weight\n");
-                exit(EXIT_FAILURE);
-            }
-            float peak;
-            memcpy(&peak, &maximum, sizeof(peak));
-#ifdef WEIGHT_INT4
-            g->scale = peak / 7.0f;
-            float factor = peak >= 0x1p-120f ? 7.0f / peak : 0.0f;
-            uint8_t q[Q8_GROUP];
-            for (int k = 0; k < len; k++)
-                q[k] = Q8_ZERO + (int8_t) nearbyintf(row[j + k] * factor);
-            if (len < Q8_GROUP) memset(q + len, Q8_ZERO, Q8_GROUP - len);
-            for (int k = 0; k < Q_BYTES; k++)
-                g->q[k] = q[k] | (q[k + Q_BYTES] << 4);
-#else
-            g->scale = peak / 127.0f;
-            // A vanishing scale cannot be inverted safely
-            float factor = peak >= 0x1p-120f ? 127.0f / peak : 0.0f;
-            for (int k = 0; k < len; k++)
-                g->q[k] = Q8_ZERO + (int8_t) nearbyintf(row[j + k] * factor);
-            if (len < Q8_GROUP) memset(g->q + len, Q8_ZERO, Q8_GROUP - len);
-#endif
-            j += len;
-        }
-    }
-    return first;
-}
-
-// Preserve the original order and keep the small RMSNorm vectors in FP32
-static Weight *read_quant_weights(FILE *file, const Config *p, TransformerWeights *w, int shared) {
-    size_t d = p->dim, h = p->hidden_dim, l = p->n_layers;
-    size_t kv = d / p->n_heads * p->n_kv_heads;
-    size_t embed = (size_t) p->vocab_size * (shared ? 1 : 2);
-    size_t blocks = (embed + l * 2 * (d + kv + h)) * weight_stride(p->dim)
-                  + l * d * weight_stride(p->hidden_dim);
-    size_t norms = (2 * l + 1) * d;
-    if (blocks > (SIZE_MAX - norms * sizeof(float)) / sizeof(Weight)) {
-        fprintf(stderr, "Weights too large\n");
-        exit(EXIT_FAILURE);
-    }
-    Weight *packed = malloc(blocks * sizeof(Weight) + norms * sizeof(float));
-    float *row = malloc((d > h ? d : h) * sizeof(float));
-    if (!packed || !row) { fprintf(stderr, "Weight allocation failed\n"); exit(EXIT_FAILURE); }
-    Weight *next = packed;
-    w->rms_att_weight = (float*) (packed + blocks);
-    w->rms_ffn_weight = w->rms_att_weight + l * d;
-    w->rms_final_weight = w->rms_ffn_weight + l * d;
-
-    w->token_embedding_table = pack_matrix(file, &next, row, p->vocab_size, p->dim);
-    read_floats(file, w->rms_att_weight, l * d);
-    w->wq = pack_matrix(file, &next, row, l * d, p->dim);
-    w->wk = pack_matrix(file, &next, row, l * kv, p->dim);
-    w->wv = pack_matrix(file, &next, row, l * kv, p->dim);
-    w->wo = pack_matrix(file, &next, row, l * d, p->dim);
-    read_floats(file, w->rms_ffn_weight, l * d);
-    w->w1 = pack_matrix(file, &next, row, l * h, p->dim);
-    w->w2 = pack_matrix(file, &next, row, l * d, p->hidden_dim);
-    w->w3 = pack_matrix(file, &next, row, l * h, p->dim);
-    read_floats(file, w->rms_final_weight, d);
-    w->wcls = w->token_embedding_table;
-    if (!shared) {
-        // Skip the two legacy RoPE tables before the separate classifier
-        long skip = (long) p->seq_len * (p->dim / p->n_heads) * sizeof(float);
-        if (fseek(file, skip, SEEK_CUR)) {
-            fprintf(stderr, "Failed to locate classifier\n");
-            exit(EXIT_FAILURE);
-        }
-        w->wcls = pack_matrix(file, &next, row, p->vocab_size, p->dim);
-    }
-    free(row);
-    return packed;
-}
-#endif
 
 void read_checkpoint(char* checkpoint, Config* config, TransformerWeights* weights,
                      int* fd, Weight** data, ssize_t* file_size) {
@@ -440,18 +257,7 @@ void read_checkpoint(char* checkpoint, Config* config, TransformerWeights* weigh
     // figure out the file size
     fseek(file, 0, SEEK_END); // move file pointer to end of file
     *file_size = ftell(file); // get the file size, in bytes
-#ifdef QUANT_WEIGHTS
-    *fd = -1;
-    check_payload(file, config, *file_size, shared_weights);
-    *data = read_quant_weights(file, config, weights, shared_weights);
-    fclose(file);
-#elif defined(WEIGHT_FP16)
-    *fd = -1;
-    size_t count = check_payload(file, config, *file_size, shared_weights);
-    *data = read_fp16_weights(file, count);
-    fclose(file);
-    memory_map_weights(weights, config, *data, shared_weights);
-#elif defined(USE_CUDA)
+#if defined(USE_CUDA)
     size_t count = check_payload(file, config, *file_size, shared_weights);
     void *mapped = mmap(NULL, *file_size, PROT_READ, MAP_PRIVATE, fileno(file), 0);
     if (mapped == MAP_FAILED) { perror("mmap"); exit(EXIT_FAILURE); }
@@ -481,21 +287,10 @@ void build_transformer(Transformer *t, char* checkpoint_path) {
     malloc_run_state(&t->state, &t->config);
 }
 
-#ifdef ACT_INT8
-static void *quant_buffer;
-static size_t quant_bytes;
-#endif
 
 void free_transformer(Transformer* t) {
-#ifdef ACT_INT8
-    free(quant_buffer);
-    quant_buffer = NULL;
-    quant_bytes = 0;
-#endif
 #ifdef USE_CUDA
     gpu_free(t->data);
-#elif defined(WEIGHT_FP16) || defined(QUANT_WEIGHTS)
-    free(t->data);
 #else
     // close the memory mapping
     if (t->data != MAP_FAILED) { munmap(t->data, t->file_size); }
@@ -770,199 +565,11 @@ static void pool_bind(int id) {
 
 // ---- kernel layer ----------------------------------------------------------
 
-#ifdef ACT_INT8
-// VNNI multiplies unsigned weights (q + Q8_ZERO) by signed activations.
-// Correct the offset once per input group before converting back to FP32.
-_Static_assert(Q8_GROUP == 64, "VNNI consumes 64 weights per vector");
-typedef struct {
-    int8_t q[Q8_GROUP];
-    int32_t bias;
-    float scale;
-} Activation;
-
-static inline Activation quantize_input(const float *x, int len) {
-    Activation a;
-    float peak = 0.0f;
-    for (int j = 0; j < len; j++) peak = fmaxf(peak, fabsf(x[j]));
-    a.scale = peak / 127.0f;
-    float factor = peak >= 0x1p-120f ? 127.0f / peak : 0.0f;
-    int sum = 0;
-    for (int j = 0; j < len; j++) {
-        a.q[j] = (int8_t) nearbyintf(x[j] * factor);
-        sum += a.q[j];
-    }
-    if (len < Q8_GROUP) memset(a.q + len, 0, Q8_GROUP - len);
-    a.bias = -Q8_ZERO * sum;
-    return a;
-}
-
-#ifdef __AVX512VNNI__
-static inline __m512i weight_bytes(const Weight *w) {
-#ifdef WEIGHT_INT4
-    __m256i q = _mm256_loadu_si256((const __m256i_u *)w->q);
-    __m512i v = _mm512_inserti64x4(_mm512_castsi256_si512(q), _mm256_srli_epi16(q, 4), 1);
-    return _mm512_and_si512(v, _mm512_set1_epi8(15));
-#else
-    return _mm512_loadu_si512(w->q);
-#endif
-}
-
-// One 32-bit lane per sequence. Each lane consumes four features at a time.
-typedef struct {
-    int32_t words[Q8_GROUP / 4][16];
-    int32_t bias[16];
-    float scale[16];
-} ActivationTile;
-
-static inline __attribute__((always_inline)) void dot_int8_tile(
-        float *out, const ActivationTile *x, const Weight *w,
-        int groups, int d, int rows, __mmask16 mask) {
-    __m512 sums[8] = {0};
-    for (int g = 0; g < groups; g++) {
-        __m512i dots[8];
-        for (int r = 0; r < rows; r++) dots[r] = _mm512_loadu_si512(x[g].bias);
-        for (int j = 0; j < Q_BYTES / 4; j++) {
-            __m512i a = _mm512_loadu_si512(x[g].words[j]);
-#ifdef WEIGHT_INT4
-            __m512i b = _mm512_loadu_si512(x[g].words[j + Q_BYTES / 4]);
-#endif
-            for (int r = 0; r < rows; r++) {
-                int32_t q;
-                memcpy(&q, w[(long) r * groups + g].q + 4*j, sizeof(q));
-#ifdef WEIGHT_INT4
-                __m512i low = _mm512_set1_epi32(q & 0x0f0f0f0f);
-                __m512i high = _mm512_set1_epi32(((uint32_t)q >> 4) & 0x0f0f0f0f);
-                dots[r] = _mm512_dpbusd_epi32(dots[r], low, a);
-                dots[r] = _mm512_dpbusd_epi32(dots[r], high, b);
-#else
-                dots[r] = _mm512_dpbusd_epi32(dots[r], _mm512_set1_epi32(q), a);
-#endif
-            }
-        }
-        __m512 sx = _mm512_loadu_ps(x[g].scale);
-        for (int r = 0; r < rows; r++) {
-            __m512 sw = _mm512_set1_ps(w[(long) r * groups + g].scale);
-            sums[r] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(dots[r]), _mm512_mul_ps(sx, sw), sums[r]);
-        }
-    }
-    if (d > INT_MAX / 15) {
-        // Scatter offsets are signed 32-bit indices
-        for (int r = 0; r < rows; r++) {
-            float values[16];
-            _mm512_storeu_ps(values, sums[r]);
-            for (int b = 0; b < 16; b++)
-                if (mask & (1u << b)) out[(long)b*d + r] = values[b];
-        }
-        return;
-    }
-    __m512i index = _mm512_mullo_epi32(_mm512_set1_epi32(d),
-        _mm512_set_epi32(15,14,13,12,11,10,9,8,7,6,5,4,3,2,1,0));
-    for (int r = 0; r < rows; r++)
-        _mm512_mask_i32scatter_ps(out + r, mask, index, sums[r], 4);
-}
-#endif
-
-// The pool consumes one immutable scratch buffer until dispatch completes.
-static void pack_activations(const float *x, int n, int B) {
-    int groups = weight_stride(n);
-    size_t bytes = (size_t) B * groups * sizeof(Activation);
-#ifdef __AVX512VNNI__
-    if (B >= 8) bytes = ((B + 15L) / 16) * groups * sizeof(ActivationTile);
-#endif
-    if (bytes > quant_bytes) {
-        free(quant_buffer);
-        quant_buffer = malloc(bytes);
-        if (!quant_buffer) { fprintf(stderr, "Activation allocation failed\n"); exit(EXIT_FAILURE); }
-        quant_bytes = bytes;
-    }
-#ifdef __AVX512VNNI__
-    if (B >= 8) {
-        ActivationTile *tile = quant_buffer;
-        for (long b = 0; b < B; b += 16) {
-            int lanes = B - b < 16 ? B - b : 16;
-            for (int g = 0; g < groups; g++, tile++) {
-                int j = g * Q8_GROUP, len = n - j < Q8_GROUP ? n - j : Q8_GROUP;
-                if (lanes < 16) memset(tile, 0, sizeof(*tile));
-                for (int k = 0; k < lanes; k++) {
-                    Activation a = quantize_input(x + (long)(b+k)*n + j, len);
-                    tile->scale[k] = a.scale;
-                    tile->bias[k] = a.bias;
-                    for (int t = 0; t < Q8_GROUP / 4; t++)
-                        memcpy(&tile->words[t][k], a.q + 4*t, 4);
-                }
-            }
-        }
-        return;
-    }
-#endif
-    Activation *a = quant_buffer;
-    for (int b = 0; b < B; b++)
-        for (int j = 0; j < n; ) {
-            int len = n - j < Q8_GROUP ? n - j : Q8_GROUP;
-            *a++ = quantize_input(x + (long)b*n + j, len);
-            j += len;
-        }
-}
-
-static void matmul_int8(float *out, const Weight *w, int n, int d, int B, int lo, int hi) {
-    int groups = weight_stride(n);
-#ifdef __AVX512VNNI__
-    if (B >= 8) {
-        const ActivationTile *x = quant_buffer;
-        for (long b = 0; b < B; b += 16, x += groups) {
-            __mmask16 mask = B - b >= 16 ? 0xffff : (1u << (B - b)) - 1;
-            int i = lo;
-            for (; i <= hi - 8; i += 8)
-                dot_int8_tile(out + (long)b*d + i, x, w + (long)i*groups, groups, d, 8, mask);
-            for (; i < hi; i++)
-                dot_int8_tile(out + (long)b*d + i, x, w + (long)i*groups, groups, d, 1, mask);
-        }
-        return;
-    }
-#endif
-    // With few sequences use lanes along the feature axis. Apply each
-    // group's correction to just one lane ahead of the final reduction.
-    const Activation *inputs = quant_buffer;
-    for (int i = lo; i < hi; i++) {
-        const Weight *row = w + (long)i * groups;
-        for (int b = 0; b < B; b++) {
-            const Activation *a = inputs + (long)b * groups;
-#ifdef __AVX512VNNI__
-            __m512 sum = _mm512_setzero_ps();
-            for (int g = 0; g < groups; g++) {
-                __m512i bias = _mm512_maskz_set1_epi32(1, a[g].bias);
-                __m512i dot = _mm512_dpbusd_epi32(bias, weight_bytes(row + g),
-                                                        _mm512_loadu_si512(a[g].q));
-                __m512 scale = _mm512_set1_ps(row[g].scale * a[g].scale);
-                sum = _mm512_fmadd_ps(_mm512_cvtepi32_ps(dot), scale, sum);
-            }
-            out[(long)b*d + i] = _mm512_reduce_add_ps(sum);
-#else
-            float sum = 0.0f;
-            for (int g = 0; g < groups; g++) {
-                int32_t dot = a[g].bias;
-                for (int j = 0; j < Q8_GROUP; j++) dot += weight_code(row + g, j) * a[g].q[j];
-                sum += dot * (row[g].scale * a[g].scale);
-            }
-            out[(long)b*d + i] = sum;
-#endif
-        }
-    }
-}
-#else
 // One row of W shared by a small group of independent sequences
 // All callers pass a constant width so GCC can unroll the lane loop
 #ifdef __AVX512F__
 static inline __m512 load_weights(const Weight *row, int j) {
-#ifdef WEIGHT_INT8
-    const Weight *g = row + j / Q8_GROUP;
-    __m128i q = _mm_loadu_si128((const __m128i_u*) (g->q + j % Q8_GROUP));
-    return _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(q)), _mm512_set1_ps(g->scale));
-#elif defined(WEIGHT_FP16)
-    return _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i_u*) (row + j)));
-#else
     return _mm512_loadu_ps(row + j);
-#endif
 }
 #endif
 
@@ -970,25 +577,6 @@ static inline void dot_batch(float *out, const float *x, const Weight *row,
                              int n, int d, int width) {
     float sum[8] = {0};
     int j = 0;
-#if (defined(WEIGHT_FP16) || defined(WEIGHT_INT8)) && defined(__AVX512F__)
-    // Widen each group of weights once and share it across the batch
-    __m512 a[8] = {0}, b[8] = {0};
-    for (; j + 32 <= n; j += 32) {
-        __m512 w0 = load_weights(row, j), w1 = load_weights(row, j + 16);
-        for (int k = 0; k < width; k++) {
-            const float *p = x + (long) k * n + j;
-            a[k] = _mm512_fmadd_ps(w0, _mm512_loadu_ps(p), a[k]);
-            b[k] = _mm512_fmadd_ps(w1, _mm512_loadu_ps(p + 16), b[k]);
-        }
-    }
-    if (j + 16 <= n) {
-        __m512 w0 = load_weights(row, j);
-        for (int k = 0; k < width; k++)
-            a[k] = _mm512_fmadd_ps(w0, _mm512_loadu_ps(x + (long) k * n + j), a[k]);
-        j += 16;
-    }
-    for (int k = 0; k < width; k++) sum[k] = _mm512_reduce_add_ps(_mm512_add_ps(a[k], b[k]));
-#endif
     for (; j < n; ++j) {
         float weight = weight_at(row, j);
         for (int k = 0; k < width; ++k)
@@ -1014,31 +602,8 @@ static inline __attribute__((always_inline)) void feat_rows(
     __m512 a[8][FEAT_GMAX] = {0};
     __m256 tail[8] = {0};
     for (int first = 0; first < n; ) {
-#if defined(WEIGHT_FP16) || defined(WEIGHT_INT8)
-        // Widen a small panel once instead of converting each broadcast
-        enum { stride = 128 };
-#ifdef WEIGHT_INT8
-        _Static_assert(stride % Q8_GROUP == 0, "Weight panels must contain whole INT8 groups");
-#endif
-        float block[8 * stride];
-        const int len = n - first < stride ? n - first : stride;
-        for (int u = 0; u < rows; u++) {
-            // A panel starts on a group boundary. Move the base pointer
-            // once per row and keep the inner offset local to the panel
-#ifdef WEIGHT_INT8
-            const Weight *p = w + (long) u * weight_stride(n) + first / Q8_GROUP;
-#else
-            const Weight *p = w + (long) u * n + first;
-#endif
-            int j = 0;
-            for (; j + 16 <= len; j += 16)
-                _mm512_storeu_ps(block + u * stride + j, load_weights(p, j));
-            for (; j < len; j++) block[u * stride + j] = weight_at(p, j);
-        }
-#else
         const int stride = n, len = n;
         const float *block = w;
-#endif
         for (int j = 0; j < len; j++) {
             const float *p = x + (long) (first + j) * width;
             for (int g = 0; g < full; g++) {
@@ -1126,13 +691,9 @@ void matmul_kernel(float* xout, const float* x, const Weight* w,
     if (B == 1) {
         for (int i = lo; i < hi; ++i) {
             const Weight *row = w + (long)i * weight_stride(n);
-#if (defined(WEIGHT_FP16) || defined(WEIGHT_INT8)) && defined(__AVX512F__)
-            dot_batch(xout + i, x, row, n, d, 1);
-#else
             float sum = 0.0f;
             for (int j = 0; j < n; ++j) sum += weight_at(row, j) * x[j];
             xout[i] = sum;
-#endif
         }
         return;
     }
@@ -1164,55 +725,8 @@ void matmul_kernel(float* xout, const float* x, const Weight* w,
             dot_batch(xout + (long)b*d + i, x + (long)b*n, row, n, d, 1);
     }
 }
-#endif
 
-#ifdef KV_FP16
-static inline void cache_store(_Float16 *dst, const float *src, int n) {
-    int i = 0;
-#ifdef __AVX512F__
-    for (; i + 16 <= n; i += 16) {
-        __m256i packed = _mm512_cvtps_ph(_mm512_loadu_ps(src + i), _MM_FROUND_TO_NEAREST_INT);
-        _mm256_storeu_si256((__m256i_u*)(dst + i), packed);
-    }
-#endif
-    for (; i < n; i++) dst[i] = (_Float16) src[i];
-}
-#endif
 
-#if defined(KV_FP16) && defined(__AVX512F__)
-static inline __m512 cache_load(const _Float16 *src) {
-    return _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i_u*)src));
-}
-
-// For 64-wide heads, convert directly into the FP32 dot products and sums
-static void attn_fp16_64(float *xb, float *att, const float *q,
-                         const KeyCache *kc, const ValueCache *vc, int len) {
-    __m512 q0 = _mm512_loadu_ps(q),      q1 = _mm512_loadu_ps(q + 16);
-    __m512 q2 = _mm512_loadu_ps(q + 32), q3 = _mm512_loadu_ps(q + 48);
-    for (int s = 0; s < len; s++) {
-        const KeyCache *k = kc + (long) s * 64;
-        __m512 a = _mm512_mul_ps(q0, cache_load(k));
-        __m512 b = _mm512_mul_ps(q1, cache_load(k + 16));
-        a = _mm512_fmadd_ps(q2, cache_load(k + 32), a);
-        b = _mm512_fmadd_ps(q3, cache_load(k + 48), b);
-        att[s] = _mm512_reduce_add_ps(_mm512_add_ps(a, b)) * 0.125f;
-    }
-    softmax(att, len);
-    __m512 a0 = _mm512_setzero_ps(), a1 = a0, a2 = a0, a3 = a0;
-    for (int s = 0; s < len; s++) {
-        const ValueCache *v = vc + (long) s * 64;
-        __m512 p = _mm512_set1_ps(att[s]);
-        a0 = _mm512_fmadd_ps(p, cache_load(v),      a0);
-        a1 = _mm512_fmadd_ps(p, cache_load(v + 16), a1);
-        a2 = _mm512_fmadd_ps(p, cache_load(v + 32), a2);
-        a3 = _mm512_fmadd_ps(p, cache_load(v + 48), a3);
-    }
-    _mm512_storeu_ps(xb,      a0);
-    _mm512_storeu_ps(xb + 16, a1);
-    _mm512_storeu_ps(xb + 32, a2);
-    _mm512_storeu_ps(xb + 48, a3);
-}
-#endif
 
 // Flat indices [lo,hi) over B * heads (sequence, head) pairs
 static void attn_kernel(const Task* t, int lo, int hi) {
@@ -1228,20 +742,9 @@ static void attn_kernel(const Task* t, int lo, int hi) {
         // A worker owns all queries sharing this KV head
         if (h % kvm == 0) {
             long src = (long) b * t->at_kv_dim + (h / kvm) * hs;
-#ifdef KV_FP16
-            cache_store(kc + (long) pos * hs, t->at_kb + src, hs);
-            cache_store(vc + (long) pos * hs, t->at_vb + src, hs);
-#else
             memcpy(kc + (long) pos * hs, t->at_kb + src, hs * sizeof(float));
             memcpy(vc + (long) pos * hs, t->at_vb + src, hs * sizeof(float));
-#endif
         }
-#if defined(KV_FP16) && defined(__AVX512F__)
-        if (hs == 64) {
-            attn_fp16_64(t->at_xb + (long) b * t->at_dim + h * hs, att, q, kc, vc, pos + 1);
-            continue;
-        }
-#endif
         for (int s = 0; s <= pos; s++) {
             const KeyCache* k = kc + (long) s * hs;
             float score = 0.0f;
@@ -1262,9 +765,6 @@ static void attn_kernel(const Task* t, int lo, int hi) {
 // ---- scheduling layer ------------------------------------------------------
 
 static void mm_rows(const Task* t, const Projection* p, int lo, int hi) {
-#ifdef ACT_INT8
-    matmul_int8(p->out, p->w, t->mm_n, p->d, t->batch, lo, hi);
-#else
 #ifdef __AVX512F__
     if (t->mm_feat) {
         matmul_kernel_feat(p->out, t->mm_x, p->w, t->mm_n, p->d, t->batch, lo, hi);
@@ -1272,7 +772,6 @@ static void mm_rows(const Task* t, const Projection* p, int lo, int hi) {
     }
 #endif
     matmul_kernel(p->out, t->mm_x, p->w, t->mm_n, p->d, t->batch, lo, hi);
-#endif
 }
 
 static void pool_chunk(const Task* t, int id, int n) {
@@ -1403,7 +902,7 @@ static void pool_dispatch(void) {
     }
 }
 
-#if defined(__AVX512F__) && !defined(ACT_INT8)
+#if defined(__AVX512F__)
 // Scratch for the feature-major path, grown on demand and shared by the pool
 static float *g_xf;
 static long g_xf_n;
@@ -1421,9 +920,6 @@ static void matmul_group(const float *x, int n, int B, const Projection *proj, i
     pool.task.kind = TASK_MATMUL;
     pool.task.batch = B;
     pool.task.mm_n = n;
-#ifdef ACT_INT8
-    pack_activations(x, n, B);
-#else
     pool.task.mm_feat = 0;
 #ifdef __AVX512F__
     // At 8 and 9 sequences the row kernel avoids the transpose at similar or lower cost
@@ -1447,7 +943,6 @@ static void matmul_group(const float *x, int n, int B, const Projection *proj, i
     }
 #endif
     pool.task.mm_x = x;
-#endif
     // Dispatch waits for all workers before the caller's descriptors expire
     pool.task.mm_proj = proj;
     pool.task.mm_count = count;
@@ -1474,11 +969,7 @@ float* forward_batch(Transformer* transformer, int* tokens, int pos, int B) {
 
     for (int b = 0; b < B; b++) {
         const Weight *embedding = w->token_embedding_table + (long) tokens[b] * stride;
-#if defined(WEIGHT_FP16) || defined(QUANT_WEIGHTS)
-        for (int i = 0; i < dim; i++) s->x[(long) b * dim + i] = weight_at(embedding, i);
-#else
         memcpy(s->x + (long) b * dim, embedding, dim * sizeof(float));
-#endif
     }
 
     for (unsigned long long l = 0; l < p->n_layers; l++) {
