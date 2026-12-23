@@ -725,6 +725,15 @@ typedef struct {
     _Atomic int stop;
     int spins;                      // PAUSEs before falling back to yield
     int inited;
+    // POOL_SCHED=dynamic: workers take blocks of output rows from a shared
+    // counter, so faster cores take more of them. Static splits each
+    // projection into n equal ranges, and the slowest core sets the time
+    int dyn, blk;
+    _Atomic int next;
+    // Default (POOL_SCHED=weighted): static, contiguous ranges sized by each bound
+    // core's maximum clock, so a 5.1 GHz core gets more rows than a 3.5 GHz one
+    int weighted;
+    double cut[POOL_MAX + 1];       // cumulative share of the rows, cut[n] = 1
 } Pool;
 
 static Pool pool;
@@ -1252,24 +1261,47 @@ static void attn_kernel(const Task* t, int lo, int hi) {
 
 // ---- scheduling layer ------------------------------------------------------
 
+static void mm_rows(const Task* t, const Projection* p, int lo, int hi) {
+#ifdef ACT_INT8
+    matmul_int8(p->out, p->w, t->mm_n, p->d, t->batch, lo, hi);
+#else
+#ifdef __AVX512F__
+    if (t->mm_feat) {
+        matmul_kernel_feat(p->out, t->mm_x, p->w, t->mm_n, p->d, t->batch, lo, hi);
+        return;
+    }
+#endif
+    matmul_kernel(p->out, t->mm_x, p->w, t->mm_n, p->d, t->batch, lo, hi);
+#endif
+}
+
 static void pool_chunk(const Task* t, int id, int n) {
+    if (t->kind == TASK_MATMUL && pool.dyn && n > 1) {
+        // Blocks are numbered across all projections of this dispatch
+        for (;;) {
+            int b = atomic_fetch_add_explicit(&pool.next, 1, memory_order_relaxed), k;
+            for (k = 0; k < t->mm_count; k++) {
+                int nb = (t->mm_proj[k].d + pool.blk - 1) / pool.blk;
+                if (b < nb) break;
+                b -= nb;
+            }
+            if (k == t->mm_count) return;
+            int lo = b * pool.blk, hi = lo + pool.blk;
+            mm_rows(t, &t->mm_proj[k], lo, hi < t->mm_proj[k].d ? hi : t->mm_proj[k].d);
+        }
+    }
     if (t->kind == TASK_MATMUL) {
         // No projection reads another's output, so one barrier suffices
         for (int k = 0; k < t->mm_count; k++) {
-            const Projection *p = &t->mm_proj[k];
-            int d = p->d;
-            int lo = (int) ((long) d * id / n), hi = (int) ((long) d * (id + 1) / n);
-#ifdef ACT_INT8
-            matmul_int8(p->out, p->w, t->mm_n, d, t->batch, lo, hi);
-#else
-#ifdef __AVX512F__
-            if (t->mm_feat) {
-                matmul_kernel_feat(p->out, t->mm_x, p->w, t->mm_n, d, t->batch, lo, hi);
+            int d = t->mm_proj[k].d;
+            if (pool.weighted && n == pool.nthreads) {
+                // whole 8-row tiles, so no core gets a partial one
+                int tiles = (d + 7) / 8;
+                int lo = 8 * (int) (tiles * pool.cut[id] + 0.5), hi = 8 * (int) (tiles * pool.cut[id + 1] + 0.5);
+                mm_rows(t, &t->mm_proj[k], lo < d ? lo : d, hi < d ? hi : d);
                 continue;
             }
-#endif
-            matmul_kernel(p->out, t->mm_x, p->w, t->mm_n, d, t->batch, lo, hi);
-#endif
+            mm_rows(t, &t->mm_proj[k], (int) ((long) d * id / n), (int) ((long) d * (id + 1) / n));
         }
     } else {
         // Never split the queries that consume the same cache entry
@@ -1320,6 +1352,33 @@ static void pool_init(void) {
     const char* sp = getenv("POOL_SPINS");
     pool.spins = sp ? atoi(sp) : 0;
     if (pool.spins < 0) pool.spins = 0;
+    const char* sc = getenv("POOL_SCHED");
+    pool.dyn = sc && strcmp(sc, "dynamic") == 0;
+    // default: weighted; POOL_SCHED=static gives n equal ranges
+    pool.weighted = !pool.dyn && !(sc && strcmp(sc, "static") == 0);
+    if (pool.weighted) {
+        // weight = the bound CPU's cpuinfo_max_freq; equal weights if unreadable
+        int ncpu = (int) sysconf(_SC_NPROCESSORS_ONLN);
+        double sum = 0, wgt[POOL_MAX];
+        for (int i = 0; i < n; i++) {
+            char path[96];
+            snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq",
+                     pool_cpu_for(i, ncpu > 0 ? ncpu : 1, pool_smt_active()));
+            long khz = 0;
+            FILE* f = fopen(path, "r");
+            if (f) { if (fscanf(f, "%ld", &khz) != 1) khz = 0; fclose(f); }
+            wgt[i] = khz > 0 ? (double) khz : 1.0;
+            sum += wgt[i];
+        }
+        pool.cut[0] = 0;
+        for (int i = 0; i < n; i++) pool.cut[i + 1] = pool.cut[i] + wgt[i] / sum;
+        pool.cut[n] = 1.0;
+        if (getenv("POOL_VERBOSE"))
+            for (int i = 0; i < n; i++) fprintf(stderr, "pool weight %d: %.0f\n", i, wgt[i]);
+    }
+    const char* bl = getenv("POOL_BLOCK");
+    pool.blk = bl ? atoi(bl) : 16;                      // two 8-row tiles
+    if (pool.blk < 1) pool.blk = 16;
     pool_bind(0);
     for (int i = 1; i < n; i++) {
         pool.wid[i] = i;
@@ -1333,6 +1392,7 @@ static void pool_dispatch(void) {
     int n = pool.nthreads;
     if (n == 1) { pool_chunk(&pool.task, 0, 1); return; }
     atomic_store_explicit(&pool.done, 0, memory_order_relaxed);
+    atomic_store_explicit(&pool.next, 0, memory_order_relaxed);   // published by the gen bump
     atomic_fetch_add_explicit(&pool.gen, 1, memory_order_release);
     if (atomic_load_explicit(&pool.sleepers, memory_order_seq_cst) > 0) {
         futex_op(&pool.gen, FUTEX_WAKE_PRIVATE, INT_MAX);
