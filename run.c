@@ -2050,6 +2050,41 @@ void generate_batch(Transformer *transformer, Tokenizer *tokenizer, Sampler *sam
 
     par_sync();
 
+    // DEMO_STREAM=1: print every sequence's pieces as "<b>\t<piece>" lines
+    // (newline and tab escaped) for bench/viewer.py, and keep going until
+    // every sequence has ended. Off by default; the benchmark path is unchanged
+    if (getenv("DEMO_STREAM")) {
+        char* done = calloc(B, 1);
+        int left = B;
+        long t0 = time_in_ms();
+        int pos = 0;
+        while (pos < steps && left > 0) {
+            int forced = pos < num_prompt_tokens - 1 ? prompt_tokens[pos + 1] : -1;
+            decode_step(transformer, sampler, token, pos, B, forced, next);
+            pos++;
+            for (int b = 0; b < B; b++) {
+                if (done[b]) continue;
+                if (next[b] == 1) { done[b] = 1; left--; printf("%d\t\x04\n", b); continue; }
+                char* piece = decode(tokenizer, token[b], next[b]);
+                printf("%d\t", b);
+                for (char* c = piece; *c; c++) {
+                    unsigned char u = *c;
+                    if (c == piece && c[1] == '\0' && !(isprint(u) || isspace(u))) break;
+                    if (*c == '\n') fputs("\\n", stdout);
+                    else if (*c == '\t') fputs(" ", stdout);
+                    else if (*c == '\\') fputs("\\\\", stdout);
+                    else putchar(*c);
+                }
+                putchar('\n');
+                token[b] = next[b];
+            }
+            fflush(stdout);
+        }
+        fprintf(stderr, "demo: %d sequences, %d steps, %.2f s\n", B, pos, (time_in_ms() - t0) / 1000.0);
+        free(done); free(prompt_tokens); free(token); free(next);
+        return;
+    }
+
     long start = 0;
     int pos = 0;
     int diverged = 0;
